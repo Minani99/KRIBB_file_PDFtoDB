@@ -11,28 +11,41 @@ import streamlit as st
 import pandas as pd
 from pathlib import Path
 import json
+import logging
 import time
 import sys
 import os
-import re
 
 # 현재 디렉토리를 Python 경로에 추가
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+# 로깅 설정 (앱 시작 시 한 번; 이미 설정돼 있으면 무시됨)
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+
 # 모듈 임포트
 from extract_pdf_to_json import extract_pdf_to_json
-from normalize_government_standard import GovernmentStandardNormalizer
-from config import INPUT_DIR, OUTPUT_DIR, NORMALIZED_OUTPUT_GOVERNMENT_DIR
+from normalize_government_standard import normalize_json_files
+from config import (
+    INPUT_DIR, OUTPUT_DIR, NORMALIZED_OUTPUT_GOVERNMENT_DIR,
+    ORACLE_CONFIG_READ, ORACLE_CONFIG_WRITE, missing_db_settings,
+)
 
 # DB 모듈 (선택적)
 try:
     from load_oracle_direct import OracleDirectLoader
-    from oracle_db_manager import OracleDBManager
-    from config import ORACLE_CONFIG, ORACLE_CONFIG_DEV
-    DB_AVAILABLE = True
+    DB_MODULE_LOADED = True
+    DB_IMPORT_ERROR = None
 except ImportError as e:
-    DB_AVAILABLE = False
-    print(f"⚠️ DB 모듈 로드 실패: {e}")
+    DB_MODULE_LOADED = False
+    DB_IMPORT_ERROR = e
+    logging.getLogger(__name__).warning(f"⚠️ DB 모듈 로드 실패: {e}")
+
+# 비밀번호 환경변수가 비어 있으면 DB 기능 비활성
+MISSING_DB_SETTINGS = missing_db_settings()
+DB_AVAILABLE = DB_MODULE_LOADED and not MISSING_DB_SETTINGS
 
 # 페이지 설정
 st.set_page_config(
@@ -64,7 +77,8 @@ def save_uploaded_files(uploaded_files):
     """업로드된 파일 저장"""
     saved_files = []
     for file in uploaded_files:
-        file_path = SERVER_INPUT_DIR / file.name
+        # 업로드 파일명에 경로가 섞여 있어도 input 폴더 밖으로 나가지 않도록 파일명만 사용
+        file_path = SERVER_INPUT_DIR / Path(file.name).name
         with open(file_path, 'wb') as f:
             f.write(file.getbuffer())
         saved_files.append(file_path)
@@ -114,80 +128,28 @@ def process_single_pdf(pdf_path, progress_callback=None):
         }
 
 
-def normalize_all_jsons(progress_callback=None):
-    """모든 JSON 정규화 (JSON → CSV)"""
-    json_files = list(SERVER_OUTPUT_DIR.glob("*.json"))
-    json_files = [f for f in json_files if not f.name.startswith('batch_')]
+def normalize_all_jsons(json_files, progress_callback=None, use_db=False):
+    """JSON 정규화 (JSON → CSV) - 이번 업로드에서 변환에 성공한 JSON만 대상"""
+    json_files = [Path(f) for f in json_files]
 
     if not json_files:
-        st.error(f"❌ {SERVER_OUTPUT_DIR}에 JSON 파일이 없습니다.")
+        st.error("❌ 정규화할 JSON 파일이 없습니다.")
         return None
 
     if progress_callback:
-        progress_callback(f"📋 {len(json_files)}개 JSON 파일 발견")
+        progress_callback(f"📋 {len(json_files)}개 JSON 파일 정규화 시작")
 
     try:
-        # 모든 JSON 로드
-        all_json_data = []
-        for i, json_file in enumerate(json_files, 1):
-            if progress_callback:
-                progress_callback(f"📂 JSON 로드 중: {json_file.name} ({i}/{len(json_files)})")
-
-            with open(json_file, 'r', encoding='utf-8') as f:
-                json_data = json.load(f)
-                all_json_data.append((json_file, json_data))
-
-        if not all_json_data:
-            st.error("❌ 로드된 JSON이 없습니다.")
-            return None
-
-        # DB 연결 (PLAN_ID 매칭용 - 선택적)
-        db_manager = None
-        if DB_AVAILABLE:
-            try:
-                db_manager = OracleDBManager(ORACLE_CONFIG)
-                db_manager.connect()
-                st.success("🔗 DB 연결 성공 (PLAN_ID 매칭용)")
-            except Exception as e:
-                st.warning(f"⚠️ DB 연결 실패 (신규 PLAN_ID로 생성): {e}")
-                db_manager = None
-
-        # 첫 번째 파일로 normalizer 초기화
-        if progress_callback:
-            progress_callback("📋 데이터 정규화 시작...")
-
-        normalizer = GovernmentStandardNormalizer(
-            str(json_files[0]),
-            str(SERVER_NORMALIZED_DIR),
-            db_manager=db_manager
+        normalizer = normalize_json_files(
+            json_files,
+            SERVER_NORMALIZED_DIR,
+            db_config=ORACLE_CONFIG_READ if use_db else None,
+            progress=progress_callback,
         )
 
-        # 각 JSON 파일별로 처리
-        for json_file, json_data in all_json_data:
-            if progress_callback:
-                progress_callback(f"📋 정규화 중: {json_file.name}")
-
-            # 파일명에서 연도 추출
-            filename = json_file.stem
-            year_match = re.search(r'(20\d{2})', filename)
-
-            if year_match:
-                doc_year = int(year_match.group(1))
-                normalizer.current_context['document_year'] = doc_year
-                normalizer.current_context['performance_year'] = doc_year - 1
-                normalizer.current_context['plan_year'] = doc_year
-
-            normalizer.normalize(json_data)
-
-        # CSV 저장
-        if progress_callback:
-            progress_callback("💾 CSV 저장 중...")
-
-        normalizer.save_to_csv()
-
-        # DB 연결 종료
-        if db_manager:
-            db_manager.close()
+        errors = normalizer.validation_stats['errors']
+        if errors:
+            st.warning(f"⚠️ 오류로 건너뛴 페이지 {len(errors)}개: {[p for p, _ in errors]}")
 
         # 통계
         stats = {
@@ -207,12 +169,13 @@ def normalize_all_jsons(progress_callback=None):
         return None
 
 
-def load_to_oracle(progress_callback=None):
+def load_to_oracle(progress_callback=None, replace=False):
     """Oracle DB 적재 (CSV → DB)"""
     if not DB_AVAILABLE:
-        st.error("❌ DB 모듈이 로드되지 않았습니다.")
+        st.error("❌ DB 기능이 비활성 상태입니다.")
         return None
 
+    loader = None
     try:
         csv_files = list(SERVER_NORMALIZED_DIR.glob("TB_PLAN_*.csv"))
         if not csv_files:
@@ -222,18 +185,18 @@ def load_to_oracle(progress_callback=None):
             progress_callback(f"🔌 Oracle DB 연결 중... ({len(csv_files)}개 CSV 발견)")
 
         loader = OracleDirectLoader(
-            db_config_read=ORACLE_CONFIG,
-            db_config_write=ORACLE_CONFIG_DEV,
-            csv_dir=str(SERVER_NORMALIZED_DIR)
+            db_config_read=ORACLE_CONFIG_READ,
+            db_config_write=ORACLE_CONFIG_WRITE,
+            csv_dir=str(SERVER_NORMALIZED_DIR),
+            replace=replace,
         )
 
         loader.connect()
 
         if progress_callback:
-            progress_callback("🔍 기존 TB_PLAN_DATA와 매칭 중...")
+            progress_callback("📥 하위 테이블 적재 중...")
 
         loader.load_with_matching()
-        loader.close()
 
         return loader.load_stats
 
@@ -249,6 +212,9 @@ def load_to_oracle(progress_callback=None):
             raise Exception("Oracle 서버 연결 실패: 서버가 실행 중인지 확인하세요.")
         else:
             raise Exception(f"Oracle DB 적재 실패: {error_msg}")
+    finally:
+        if loader:
+            loader.close()
 
 
 def display_csv_data(csv_dir):
@@ -310,46 +276,66 @@ def main():
             help="체크 해제 시 CSV만 생성"
         )
 
-        if not DB_AVAILABLE:
-            st.warning("⚠️ DB 모듈 미로드")
+        replace_existing = st.checkbox(
+            "♻️ 이미 적재된 사업 데이터 교체",
+            value=False,
+            disabled=not DB_AVAILABLE,
+            help="체크하면 이미 적재된 사업(PLAN_ID)의 하위 데이터를 지우고 다시 적재합니다. 해제 시 건너뜀"
+        )
+
+        if not DB_MODULE_LOADED:
+            st.warning(f"⚠️ DB 모듈 미로드: {DB_IMPORT_ERROR}")
+        elif MISSING_DB_SETTINGS:
+            st.warning(
+                "⚠️ DB 비밀번호 환경변수가 설정되지 않아 DB 기능이 비활성화되었습니다: "
+                f"{', '.join(MISSING_DB_SETTINGS)}\n\n"
+                "프로젝트 폴더에서 `.env.example`을 복사해 `.env`를 만들고 값을 채운 뒤 앱을 다시 시작하세요."
+            )
 
         st.markdown("---")
 
         if DB_AVAILABLE:
             st.subheader("📊 Oracle DB 정보")
-            st.text(f"🔍 읽기: {ORACLE_CONFIG['user']}@{ORACLE_CONFIG['host']}")
-            st.text(f"✍️ 쓰기: {ORACLE_CONFIG_DEV['user']}@{ORACLE_CONFIG_DEV['host']}")
+            st.text(f"🔍 읽기: {ORACLE_CONFIG_READ['user']}@{ORACLE_CONFIG_READ['host']}")
+            st.text(f"✍️ 쓰기: {ORACLE_CONFIG_WRITE['user']}@{ORACLE_CONFIG_WRITE['host']}")
 
             st.markdown("---")
 
-            # DB 초기화 버튼
-            if st.button("🗑️ BICS_DEV 하위테이블 초기화", type="secondary"):
+            # DB 초기화 버튼 (확인 체크 후에만 활성화)
+            confirm_reset = st.checkbox(
+                "⚠️ BICS_DEV 하위테이블 4개의 모든 데이터를 삭제합니다 (되돌릴 수 없음)",
+                value=False,
+                key="confirm_reset"
+            )
+            if st.button("🗑️ BICS_DEV 하위테이블 초기화", type="secondary", disabled=not confirm_reset):
+                loader = None
                 try:
                     with st.spinner("초기화 중..."):
                         loader = OracleDirectLoader(
-                            db_config_read=ORACLE_CONFIG,
-                            db_config_write=ORACLE_CONFIG_DEV,
+                            db_config_read=ORACLE_CONFIG_READ,
+                            db_config_write=ORACLE_CONFIG_WRITE,
                             csv_dir=str(SERVER_NORMALIZED_DIR)
                         )
                         loader.connect()
                         
-                        cursor = loader.db_manager_write.connection.cursor()
+                        connection = loader.db_manager_write.connection
                         tables = ['TB_PLAN_ACHIEVEMENTS', 'TB_PLAN_PERFORMANCE', 
                                  'TB_PLAN_SCHEDULE', 'TB_PLAN_BUDGET']
                         
-                        for table in tables:
-                            try:
-                                cursor.execute(f"DELETE FROM {table}")
-                                loader.db_manager_write.connection.commit()
-                                st.success(f"✅ {table} 삭제 완료")
-                            except Exception as e:
-                                st.warning(f"⚠️ {table}: {e}")
-                        
-                        cursor.close()
-                        loader.close()
+                        with connection.cursor() as cursor:
+                            for table in tables:
+                                try:
+                                    cursor.execute(f"DELETE FROM {table}")
+                                    connection.commit()
+                                    st.success(f"✅ {table} 삭제 완료")
+                                except Exception as e:
+                                    st.warning(f"⚠️ {table}: {e}")
                         
                 except Exception as e:
                     st.error(f"❌ 초기화 실패: {e}")
+                finally:
+                    if loader:
+                        loader.close()
 
         st.markdown("---")
         st.info("""
@@ -430,7 +416,12 @@ def main():
 
                     # 3단계: JSON → CSV 정규화
                     status_text.text("📋 데이터 정규화 중...")
-                    norm_stats = normalize_all_jsons(lambda msg: status_text.text(msg))
+                    success_jsons = [r['json_path'] for r in results if r['status'] == 'success']
+                    norm_stats = normalize_all_jsons(
+                        success_jsons,
+                        lambda msg: status_text.text(msg),
+                        use_db=DB_AVAILABLE,
+                    )
                     st.session_state.normalized_stats = norm_stats
                     progress_bar.progress(0.7)
 
@@ -448,12 +439,18 @@ def main():
                     if enable_db_load and DB_AVAILABLE:
                         status_text.text("🗄️ Oracle DB 적재 중...")
                         try:
-                            db_stats = load_to_oracle(lambda msg: status_text.text(msg))
+                            db_stats = load_to_oracle(lambda msg: status_text.text(msg), replace=replace_existing)
                             st.session_state.db_stats = db_stats
                             progress_bar.progress(1.0)
                             
                             if db_stats:
-                                st.success(f"✅ DB 적재 완료: {db_stats['total_records']}건")
+                                st.success(
+                                    f"✅ DB 적재 완료: {db_stats['total_records']}건 "
+                                    f"(건너뜀 {db_stats.get('skipped_unmatched', 0) + db_stats.get('skipped_existing', 0) + db_stats.get('skipped_invalid', 0)}건, "
+                                    f"실패 {db_stats.get('failed', 0)}건)"
+                                )
+                                if db_stats.get('failed', 0):
+                                    st.warning("⚠️ 일부 행 INSERT 실패 - 로그에서 상세 원인을 확인하세요.")
                         except Exception as db_error:
                             st.error(f"❌ DB 적재 실패: {db_error}")
                             st.warning("⚠️ CSV 파일은 정상 생성되었습니다.")
@@ -546,6 +543,19 @@ def main():
             with cols[3]:
                 st.metric("⚠️ 차이점", f"{stats.get('diff_found', 0)}건")
 
+            cols = st.columns(4)
+            with cols[0]:
+                st.metric("⏭️ 건너뜀(미매칭)", f"{stats.get('skipped_unmatched', 0):,}건")
+            with cols[1]:
+                st.metric("⏭️ 건너뜀(이미 적재)", f"{stats.get('skipped_existing', 0):,}건")
+            with cols[2]:
+                st.metric("⏭️ 건너뜀(연도 오류)", f"{stats.get('skipped_invalid', 0):,}건")
+            with cols[3]:
+                st.metric("❌ INSERT 실패", f"{stats.get('failed', 0):,}건")
+
+            if stats.get('skipped_existing', 0) > 0:
+                st.info("ℹ️ 이미 적재된 사업은 건너뛰었습니다. 다시 적재하려면 사이드바의 '이미 적재된 사업 데이터 교체'를 체크하세요.")
+
             if stats.get('unmatched', 0) > 0:
                 st.warning(f"⚠️ 매칭 실패 {stats['unmatched']}건 - 신규 사업으로 추정됩니다.")
                 
@@ -557,7 +567,17 @@ def main():
                         st.dataframe(df, use_container_width=True)
 
             st.subheader("📊 테이블별 통계")
-            if 'records_by_table' in stats:
+            if stats.get('details_by_table'):
+                table_data = [{
+                    '테이블': k,
+                    '적재': f"{v['loaded']:,}건",
+                    '건너뜀(미매칭)': f"{v['skipped_unmatched']:,}건",
+                    '건너뜀(이미 적재)': f"{v['skipped_existing']:,}건",
+                    '삭제 후 교체': f"{v['deleted']:,}건",
+                    '실패': f"{v['failed']:,}건",
+                } for k, v in stats['details_by_table'].items()]
+                st.dataframe(pd.DataFrame(table_data), use_container_width=True)
+            elif 'records_by_table' in stats:
                 table_data = [{'테이블': k, '레코드 수': f"{v:,}건"} 
                              for k, v in stats['records_by_table'].items()]
                 st.dataframe(pd.DataFrame(table_data), use_container_width=True)

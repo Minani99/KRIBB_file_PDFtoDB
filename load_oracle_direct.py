@@ -1,53 +1,204 @@
 #!/usr/bin/env python3
 """
 Oracle 데이터베이스 직접 적재 모듈
-- BICS (읽기): 기존 TB_PLAN_DATA 조회 및 PLAN_ID 매칭
+- BICS (읽기): 기존 TB_PLAN_DATA를 BICS_DEV로 복사할 때만 사용 (SELECT만 수행)
 - BICS_DEV (쓰기): 하위 테이블 적재
+
+PLAN_ID 매칭은 정규화 단계(normalize_government_standard.py)에서 끝나 있으므로,
+이 모듈은 CSV의 PLAN_ID를 그대로 사용해 하위 테이블 4개를 적재합니다.
+- PLAN_ID가 없거나 TEMP_로 시작하는 행(매칭 실패 = 신규 사업 추정)은 적재하지 않음
+- 이미 적재된 PLAN_ID의 행은 기본적으로 건너뜀 (replace=True면 지우고 다시 적재)
+- executemany + batcherrors로 한 번에 적재하고, 실패 건수를 집계해 경고로 출력
 """
 import csv
 import re
 import logging
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Any, Optional, Tuple
-from datetime import datetime
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from oracle_db_manager import OracleDBManager
 
-# 로깅 설정
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s'
-)
 logger = logging.getLogger(__name__)
+
+# 하위 테이블 ID / PLAN_ID 컬럼 길이 (CHAR(30))
+ID_LENGTH = 30
+
+
+def safe_float(val: Any) -> Optional[float]:
+    """'1,234' 같은 문자열을 float로 (비어 있거나 숫자가 아니면 None)"""
+    try:
+        if val and str(val).strip():
+            return float(str(val).replace(',', ''))
+    except (ValueError, TypeError):
+        pass
+    return None
+
+
+def _pad_id(value: str) -> str:
+    """CHAR(30) 컬럼 형식으로 패딩"""
+    return value.ljust(ID_LENGTH)[:ID_LENGTH]
+
+
+# ---------------------------------------------------------------------------
+# 하위 테이블 정의
+#   to_bind(record, row_id, padded_plan_id, year, order_in_plan) -> INSERT 바인드 튜플
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class ChildTableSpec:
+    table: str
+    csv_file: str
+    id_col: str
+    prefix: str
+    year_col: str
+    insert_sql: str
+    to_bind: Callable[[Dict[str, str], str, str, int, int], Tuple]
+
+
+def _budget_bind(record, row_id, plan_id, year, order):
+    return (
+        row_id,
+        plan_id,
+        year,
+        record.get('CATEGORY', '계획'),
+        safe_float(record.get('TOTAL_AMOUNT')),
+        safe_float(record.get('GOV_AMOUNT')),
+        safe_float(record.get('PRIVATE_AMOUNT')),
+        safe_float(record.get('LOCAL_AMOUNT')),
+        safe_float(record.get('ETC_AMOUNT')),
+    )
+
+
+def _schedule_bind(record, row_id, plan_id, year, order):
+    return (
+        row_id,
+        plan_id,
+        year,
+        record.get('QUARTER', ''),
+        (record.get('TASK_NAME') or '')[:768],
+        (record.get('TASK_CONTENT') or '')[:4000],
+        record.get('START_DATE'),
+        record.get('END_DATE'),
+    )
+
+
+def _performance_bind(record, row_id, plan_id, year, order):
+    return (
+        row_id,
+        plan_id,
+        year,
+        (record.get('PERFORMANCE_TYPE') or '')[:100],
+        (record.get('CATEGORY') or '')[:200],
+        safe_float(record.get('VALUE')),
+        (record.get('UNIT') or '')[:50],
+        (record.get('ORIGINAL_TEXT') or '')[:4000],
+    )
+
+
+def _achievement_bind(record, row_id, plan_id, year, order):
+    # CSV에 순서 값이 있으면 사용, 없으면 PLAN_ID 안에서의 순번
+    raw_order = (record.get('ACHIEVEMENT_ORDER') or '').strip()
+    try:
+        achievement_order = int(float(raw_order)) if raw_order else order
+    except ValueError:
+        achievement_order = order
+    return (
+        row_id,
+        plan_id,
+        year,
+        achievement_order,
+        (record.get('DESCRIPTION') or '')[:4000],
+    )
+
+
+CHILD_TABLES: List[ChildTableSpec] = [
+    ChildTableSpec(
+        table='TB_PLAN_BUDGET', csv_file='TB_PLAN_BUDGET.csv', id_col='BUDGET_ID', prefix='BUD',
+        year_col='BUDGET_YEAR',
+        insert_sql="""
+            INSERT INTO TB_PLAN_BUDGET (
+                BUDGET_ID, PLAN_ID, BUDGET_YEAR, CATEGORY,
+                TOTAL_AMOUNT, GOV_AMOUNT, PRIVATE_AMOUNT, LOCAL_AMOUNT, ETC_AMOUNT
+            ) VALUES (
+                :1, :2, :3, :4, :5, :6, :7, :8, :9
+            )
+        """,
+        to_bind=_budget_bind,
+    ),
+    ChildTableSpec(
+        table='TB_PLAN_SCHEDULE', csv_file='TB_PLAN_SCHEDULE.csv', id_col='SCHEDULE_ID', prefix='SCH',
+        year_col='SCHEDULE_YEAR',
+        insert_sql="""
+            INSERT INTO TB_PLAN_SCHEDULE (
+                SCHEDULE_ID, PLAN_ID, SCHEDULE_YEAR, QUARTER,
+                TASK_NAME, TASK_CONTENT, START_DATE, END_DATE
+            ) VALUES (
+                :1, :2, :3, :4, :5, :6, TO_DATE(:7, 'YYYY-MM-DD'), TO_DATE(:8, 'YYYY-MM-DD')
+            )
+        """,
+        to_bind=_schedule_bind,
+    ),
+    ChildTableSpec(
+        table='TB_PLAN_PERFORMANCE', csv_file='TB_PLAN_PERFORMANCE.csv', id_col='PERFORMANCE_ID', prefix='PRF',
+        year_col='PERFORMANCE_YEAR',
+        insert_sql="""
+            INSERT INTO TB_PLAN_PERFORMANCE (
+                PERFORMANCE_ID, PLAN_ID, PERFORMANCE_YEAR, PERFORMANCE_TYPE,
+                CATEGORY, VALUE, UNIT, ORIGINAL_TEXT
+            ) VALUES (
+                :1, :2, :3, :4, :5, :6, :7, :8
+            )
+        """,
+        to_bind=_performance_bind,
+    ),
+    ChildTableSpec(
+        table='TB_PLAN_ACHIEVEMENTS', csv_file='TB_PLAN_ACHIEVEMENTS.csv', id_col='ACHIEVEMENT_ID', prefix='ACH',
+        year_col='ACHIEVEMENT_YEAR',
+        insert_sql="""
+            INSERT INTO TB_PLAN_ACHIEVEMENTS (
+                ACHIEVEMENT_ID, PLAN_ID, ACHIEVEMENT_YEAR,
+                ACHIEVEMENT_ORDER, DESCRIPTION
+            ) VALUES (
+                :1, :2, :3, :4, :5
+            )
+        """,
+        to_bind=_achievement_bind,
+    ),
+]
 
 
 class OracleDirectLoader:
     """Oracle DB 직접 적재 클래스"""
 
-    def __init__(self, db_config_read: Dict, db_config_write: Dict, csv_dir: str):
+    def __init__(self, db_config_read: Dict, db_config_write: Dict, csv_dir: str, replace: bool = False):
         """
         Args:
-            db_config_read: 읽기용 DB 설정 (BICS - TB_PLAN_DATA 조회)
+            db_config_read: 읽기용 DB 설정 (BICS - TB_PLAN_DATA 복사 원본, SELECT만)
             db_config_write: 쓰기용 DB 설정 (BICS_DEV - 하위 테이블 적재)
             csv_dir: CSV 파일 디렉토리
+            replace: True면 이미 적재된 PLAN_ID의 하위 데이터를 지우고 다시 적재
         """
         self.db_config_read = db_config_read
         self.db_config_write = db_config_write
         self.csv_dir = Path(csv_dir)
-        
+        self.replace = replace
+
         self.db_manager_read = None  # BICS (읽기)
         self.db_manager_write = None  # BICS_DEV (쓰기)
-        
-        # 기존 PLAN_DATA 캐시
-        self.existing_plan_data = {}  # {(year, biz_nm, detail_biz_nm): plan_id}
-        
+
         # 적재 통계
         self.load_stats = {
             'total_records': 0,
             'matched': 0,
             'unmatched': 0,
             'diff_found': 0,
-            'records_by_table': {}
+            'records_by_table': {},     # {테이블: 적재 건수}
+            'skipped_unmatched': 0,     # PLAN_ID 없음/TEMP_ (매칭 실패 사업)
+            'skipped_invalid': 0,       # 연도 없음/형식 오류
+            'skipped_existing': 0,      # 이미 적재된 PLAN_ID (replace=False)
+            'deleted': 0,               # replace=True로 지운 기존 행
+            'failed': 0,                # INSERT 실패 (batcherrors)
+            'details_by_table': {},     # {테이블: {위 항목별 건수}}
         }
 
     def connect(self):
@@ -76,129 +227,53 @@ class OracleDirectLoader:
         if self.db_manager_write:
             self.db_manager_write.close()
 
-    def _load_existing_plan_data(self):
-        """기존 TB_PLAN_DATA 로드 (BICS에서)"""
-        logger.info("📋 기존 TB_PLAN_DATA 로드 중...")
-        
-        try:
-            cursor = self.db_manager_read.connection.cursor()
-            query = """
-                SELECT PLAN_ID, YEAR, BIZ_NM, DETAIL_BIZ_NM
-                FROM TB_PLAN_DATA
-                WHERE DELETE_YN = 'N'
-            """
-            cursor.execute(query)
-            
-            count = 0
-            for plan_id, year, biz_nm, detail_biz_nm in cursor:
-                count += 1
-                # 정규화된 키 생성
-                biz_nm_clean = (biz_nm or "").strip()
-                detail_biz_nm_clean = (detail_biz_nm or "").strip()
-                
-                key = (year, biz_nm_clean, detail_biz_nm_clean)
-                self.existing_plan_data[key] = (plan_id or "").strip()
-            
-            cursor.close()
-            logger.info(f"✅ 기존 TB_PLAN_DATA 로드 완료: {count}건")
-            
-        except Exception as e:
-            logger.warning(f"⚠️ TB_PLAN_DATA 로드 실패: {e}")
+    def __enter__(self) -> "OracleDirectLoader":
+        self.connect()
+        return self
 
-    def _normalize_for_matching(self, text: str) -> str:
-        """매칭용 텍스트 정규화"""
-        if not text:
-            return ""
-        
-        # 특수문자 통일
-        text = text.replace('∙', ' ').replace('·', ' ').replace('・', ' ')
-        text = text.replace('/', ' ').replace('-', ' ')
-        
-        # 괄호 제거
-        text = re.sub(r'\([^)]*\)', '', text)
-        text = re.sub(r'\[[^\]]*\]', '', text)
-        
-        # 공백 제거
-        text = re.sub(r'\s+', '', text)
-        
-        return text.strip()
-
-    def _find_plan_id(self, year: int, biz_nm: str, detail_biz_nm: str) -> Tuple[Optional[str], str]:
-        """
-        PLAN_ID 찾기
-        
-        Returns:
-            (plan_id, reason) - plan_id가 None이면 매칭 실패
-        """
-        # 1. 완전 일치
-        key = (year, biz_nm.strip(), detail_biz_nm.strip())
-        if key in self.existing_plan_data:
-            return (self.existing_plan_data[key], "완전일치")
-        
-        # 2. 정규화 후 매칭
-        norm_biz = self._normalize_for_matching(biz_nm)
-        norm_detail = self._normalize_for_matching(detail_biz_nm)
-        
-        for (db_year, db_biz, db_detail), plan_id in self.existing_plan_data.items():
-            if db_year != year:
-                continue
-            
-            db_norm_biz = self._normalize_for_matching(db_biz)
-            db_norm_detail = self._normalize_for_matching(db_detail)
-            
-            # BIZ_NM과 DETAIL_BIZ_NM 둘 다 정규화 후 일치
-            if norm_biz == db_norm_biz and norm_detail == db_norm_detail:
-                return (plan_id, "정규화매칭")
-            
-            # BIZ_NM만 일치하고 DETAIL이 유사
-            if norm_biz == db_norm_biz:
-                # 부분 문자열 포함 체크
-                if norm_detail in db_norm_detail or db_norm_detail in norm_detail:
-                    return (plan_id, "부분매칭")
-        
-        return (None, "매칭실패")
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
     def _copy_plan_data_to_dev(self):
         """
-        BICS의 TB_PLAN_DATA를 BICS_DEV로 복사 (FK 제약조건용)
-        - 이미 존재하면 건너뜀
+        BICS의 TB_PLAN_DATA 중 BICS_DEV에 없는 PLAN_ID만 복사 (하위 테이블 FK 제약조건용)
+        - 실패해도 로그만 남기고 계속 진행
         """
         logger.info("📋 TB_PLAN_DATA 복사 확인 중...")
-        
+        write_conn = self.db_manager_write.connection
+
         try:
-            # BICS_DEV에 TB_PLAN_DATA 레코드 수 확인
-            cursor_write = self.db_manager_write.connection.cursor()
-            cursor_write.execute("SELECT COUNT(*) FROM TB_PLAN_DATA")
-            dev_count = cursor_write.fetchone()[0]
-            
-            if dev_count > 0:
-                logger.info(f"✅ BICS_DEV.TB_PLAN_DATA 이미 존재: {dev_count}건")
-                cursor_write.close()
+            # BICS_DEV에 이미 있는 PLAN_ID
+            with write_conn.cursor() as cursor_write:
+                cursor_write.execute("SELECT PLAN_ID FROM TB_PLAN_DATA")
+                dev_plan_ids = {(row[0] or '').strip() for row in cursor_write.fetchall()}
+
+            # BICS에서 데이터 조회 (SELECT만)
+            with self.db_manager_read.connection.cursor() as cursor_read:
+                cursor_read.execute("SELECT * FROM TB_PLAN_DATA WHERE DELETE_YN = 'N'")
+                columns = [desc[0] for desc in cursor_read.description]
+                rows = cursor_read.fetchall()
+
+            plan_id_idx = columns.index('PLAN_ID')
+            new_rows = [row for row in rows if (row[plan_id_idx] or '').strip() not in dev_plan_ids]
+
+            if not new_rows:
+                logger.info(f"✅ BICS_DEV.TB_PLAN_DATA 최신 상태 (기존 {len(dev_plan_ids)}건, 추가 복사 없음)")
                 return
-            
-            # BICS에서 데이터 조회
-            cursor_read = self.db_manager_read.connection.cursor()
-            cursor_read.execute("SELECT * FROM TB_PLAN_DATA WHERE DELETE_YN = 'N'")
-            
-            # 컬럼명 가져오기
-            columns = [desc[0] for desc in cursor_read.description]
-            
-            # 데이터 복사
-            rows = cursor_read.fetchall()
-            if rows:
-                placeholders = ', '.join([f':{i+1}' for i in range(len(columns))])
-                insert_sql = f"INSERT INTO TB_PLAN_DATA ({', '.join(columns)}) VALUES ({placeholders})"
-                
-                cursor_write.executemany(insert_sql, rows)
-                self.db_manager_write.connection.commit()
-                
-                logger.info(f"✅ TB_PLAN_DATA 복사 완료: {len(rows)}건")
-            
-            cursor_read.close()
-            cursor_write.close()
-            
+
+            placeholders = ', '.join([f':{i+1}' for i in range(len(columns))])
+            insert_sql = f"INSERT INTO TB_PLAN_DATA ({', '.join(columns)}) VALUES ({placeholders})"
+            with write_conn.cursor() as cursor_write:
+                cursor_write.executemany(insert_sql, new_rows)
+            write_conn.commit()
+            logger.info(f"✅ TB_PLAN_DATA 복사 완료: {len(new_rows)}건 추가 (기존 {len(dev_plan_ids)}건)")
+
         except Exception as e:
             logger.error(f"❌ TB_PLAN_DATA 복사 실패: {e}")
+            try:
+                write_conn.rollback()
+            except Exception:
+                pass
             # 실패해도 계속 진행 (이미 존재할 수 있음)
 
     def _read_csv(self, filename: str) -> List[Dict]:
@@ -207,7 +282,7 @@ class OracleDirectLoader:
         if not csv_path.exists():
             logger.warning(f"⚠️ CSV 파일 없음: {filename}")
             return []
-        
+
         try:
             with open(csv_path, 'r', encoding='utf-8-sig') as f:
                 reader = csv.DictReader(f)
@@ -217,235 +292,134 @@ class OracleDirectLoader:
             return []
 
     def _generate_id(self, prefix: str, year: int, seq: int) -> str:
-        """ID 생성 (CHAR(30) 포맷)"""
-        # 예: BUD_2024_0001 형식, 총 30자
-        id_str = f"{prefix}_{year}_{seq:06d}"
-        return id_str.ljust(30)[:30]
+        """ID 생성 (CHAR(30) 포맷, 예: BUD_2024_000001)"""
+        return _pad_id(f"{prefix}_{year}_{seq:06d}")
 
-    def _load_budget(self, records: List[Dict]) -> int:
-        """TB_PLAN_BUDGET 적재"""
-        if not records:
-            return 0
-        
-        cursor = self.db_manager_write.connection.cursor()
-        loaded = 0
-        
-        for idx, record in enumerate(records, 1):
-            try:
-                plan_id = record.get('PLAN_ID', '').strip()
-                if not plan_id or plan_id.startswith('TEMP_'):
-                    continue
-                
-                budget_year = record.get('BUDGET_YEAR')
-                if not budget_year:
-                    continue
-                
-                budget_id = self._generate_id('BUD', int(budget_year), idx)
-                
-                sql = """
-                    INSERT INTO TB_PLAN_BUDGET (
-                        BUDGET_ID, PLAN_ID, BUDGET_YEAR, CATEGORY,
-                        TOTAL_AMOUNT, GOV_AMOUNT, PRIVATE_AMOUNT, LOCAL_AMOUNT, ETC_AMOUNT
-                    ) VALUES (
-                        :1, :2, :3, :4, :5, :6, :7, :8, :9
-                    )
-                """
-                
-                def safe_float(val):
-                    try:
-                        if val and str(val).strip():
-                            return float(str(val).replace(',', ''))
-                    except:
-                        pass
-                    return None
-                
-                cursor.execute(sql, (
-                    budget_id,
-                    plan_id.ljust(30)[:30],
-                    int(budget_year),
-                    record.get('CATEGORY', '계획'),
-                    safe_float(record.get('TOTAL_AMOUNT')),
-                    safe_float(record.get('GOV_AMOUNT')),
-                    safe_float(record.get('PRIVATE_AMOUNT')),
-                    safe_float(record.get('LOCAL_AMOUNT')),
-                    safe_float(record.get('ETC_AMOUNT'))
-                ))
-                loaded += 1
-                
-            except Exception as e:
-                logger.debug(f"Budget 적재 실패: {e}")
-                continue
-        
-        self.db_manager_write.connection.commit()
-        cursor.close()
-        return loaded
+    def _load_child_table(self, spec: ChildTableSpec, records: List[Dict]) -> Dict[str, int]:
+        """
+        하위 테이블 1개 적재
 
-    def _load_schedule(self, records: List[Dict]) -> int:
-        """TB_PLAN_SCHEDULE 적재"""
+        ① PLAN_ID 없음 / TEMP_ / 연도 없음 행 제외
+        ② 대상 테이블의 기존 ID, PLAN_ID 조회
+        ③ 이미 적재된 PLAN_ID 행은 건너뜀 (replace=True면 기존 행 DELETE 후 다시 적재)
+        ④ 새 ID 순번은 기존 최대 순번 다음부터
+        ⑤ executemany(batcherrors=True)로 적재, 실패 건수 집계
+        ⑥ commit (예외 시 rollback 후 다시 raise)
+        """
+        result = {'csv_rows': len(records), 'loaded': 0, 'skipped_unmatched': 0,
+                  'skipped_invalid': 0, 'skipped_existing': 0, 'deleted': 0, 'failed': 0}
         if not records:
-            return 0
-        
-        cursor = self.db_manager_write.connection.cursor()
-        loaded = 0
-        
-        for idx, record in enumerate(records, 1):
-            try:
-                plan_id = record.get('PLAN_ID', '').strip()
-                if not plan_id or plan_id.startswith('TEMP_'):
-                    continue
-                
-                schedule_year = record.get('SCHEDULE_YEAR')
-                if not schedule_year:
-                    continue
-                
-                schedule_id = self._generate_id('SCH', int(schedule_year), idx)
-                
-                sql = """
-                    INSERT INTO TB_PLAN_SCHEDULE (
-                        SCHEDULE_ID, PLAN_ID, SCHEDULE_YEAR, QUARTER,
-                        TASK_NAME, TASK_CONTENT, START_DATE, END_DATE
-                    ) VALUES (
-                        :1, :2, :3, :4, :5, :6, TO_DATE(:7, 'YYYY-MM-DD'), TO_DATE(:8, 'YYYY-MM-DD')
-                    )
-                """
-                
-                cursor.execute(sql, (
-                    schedule_id,
-                    plan_id.ljust(30)[:30],
-                    int(schedule_year),
-                    record.get('QUARTER', ''),
-                    (record.get('TASK_NAME') or '')[:768],
-                    (record.get('TASK_CONTENT') or '')[:4000],
-                    record.get('START_DATE'),
-                    record.get('END_DATE')
-                ))
-                loaded += 1
-                
-            except Exception as e:
-                logger.debug(f"Schedule 적재 실패: {e}")
-                continue
-        
-        self.db_manager_write.connection.commit()
-        cursor.close()
-        return loaded
+            return result
 
-    def _load_performance(self, records: List[Dict]) -> int:
-        """TB_PLAN_PERFORMANCE 적재"""
-        if not records:
-            return 0
-        
-        cursor = self.db_manager_write.connection.cursor()
-        loaded = 0
-        
-        for idx, record in enumerate(records, 1):
-            try:
-                plan_id = record.get('PLAN_ID', '').strip()
-                if not plan_id or plan_id.startswith('TEMP_'):
-                    continue
-                
-                perf_year = record.get('PERFORMANCE_YEAR')
-                if not perf_year:
-                    continue
-                
-                perf_id = self._generate_id('PRF', int(perf_year), idx)
-                
-                sql = """
-                    INSERT INTO TB_PLAN_PERFORMANCE (
-                        PERFORMANCE_ID, PLAN_ID, PERFORMANCE_YEAR, PERFORMANCE_TYPE,
-                        CATEGORY, VALUE, UNIT, ORIGINAL_TEXT
-                    ) VALUES (
-                        :1, :2, :3, :4, :5, :6, :7, :8
-                    )
-                """
-                
-                def safe_float(val):
-                    try:
-                        if val and str(val).strip():
-                            return float(str(val).replace(',', ''))
-                    except:
-                        pass
-                    return None
-                
-                cursor.execute(sql, (
-                    perf_id,
-                    plan_id.ljust(30)[:30],
-                    int(perf_year),
-                    (record.get('PERFORMANCE_TYPE') or '')[:100],
-                    (record.get('CATEGORY') or '')[:200],
-                    safe_float(record.get('VALUE')),
-                    (record.get('UNIT') or '')[:50],
-                    (record.get('ORIGINAL_TEXT') or '')[:4000]
-                ))
-                loaded += 1
-                
-            except Exception as e:
-                logger.debug(f"Performance 적재 실패: {e}")
+        # ① 적재 대상 행 선별
+        valid: List[Tuple[Dict, str, int, int]] = []  # (record, plan_id, year, PLAN_ID 내 순번)
+        order_in_plan: Dict[str, int] = {}
+        no_plan_id = temp_plan_id = 0
+        for record in records:
+            plan_id = (record.get('PLAN_ID') or '').strip()
+            if not plan_id:
+                no_plan_id += 1
                 continue
-        
-        self.db_manager_write.connection.commit()
-        cursor.close()
-        return loaded
+            if plan_id.startswith('TEMP_'):
+                temp_plan_id += 1
+                continue
+            try:
+                year = int((record.get(spec.year_col) or '').strip())
+            except ValueError:
+                result['skipped_invalid'] += 1
+                continue
+            order_in_plan[plan_id] = order_in_plan.get(plan_id, 0) + 1
+            valid.append((record, plan_id, year, order_in_plan[plan_id]))
 
-    def _load_achievements(self, records: List[Dict]) -> int:
-        """TB_PLAN_ACHIEVEMENTS 적재"""
-        if not records:
-            return 0
-        
-        cursor = self.db_manager_write.connection.cursor()
-        loaded = 0
-        
-        for idx, record in enumerate(records, 1):
-            try:
-                plan_id = record.get('PLAN_ID', '').strip()
-                if not plan_id or plan_id.startswith('TEMP_'):
-                    continue
-                
-                ach_year = record.get('ACHIEVEMENT_YEAR')
-                if not ach_year:
-                    continue
-                
-                ach_id = self._generate_id('ACH', int(ach_year), idx)
-                
-                sql = """
-                    INSERT INTO TB_PLAN_ACHIEVEMENTS (
-                        ACHIEVEMENT_ID, PLAN_ID, ACHIEVEMENT_YEAR,
-                        ACHIEVEMENT_ORDER, DESCRIPTION
-                    ) VALUES (
-                        :1, :2, :3, :4, :5
-                    )
-                """
-                
-                cursor.execute(sql, (
-                    ach_id,
-                    plan_id.ljust(30)[:30],
-                    int(ach_year),
-                    record.get('ACHIEVEMENT_ORDER', idx),
-                    (record.get('DESCRIPTION') or '')[:4000]
-                ))
-                loaded += 1
-                
-            except Exception as e:
-                logger.debug(f"Achievement 적재 실패: {e}")
-                continue
-        
-        self.db_manager_write.connection.commit()
-        cursor.close()
-        return loaded
+        result['skipped_unmatched'] = no_plan_id + temp_plan_id
+        if no_plan_id or temp_plan_id:
+            logger.info(f"   {spec.table}: 매칭 안 된 행 제외 (PLAN_ID 없음 {no_plan_id}건, TEMP_ {temp_plan_id}건)")
+        if result['skipped_invalid']:
+            logger.warning(f"   ⚠️ {spec.table}: 연도({spec.year_col}) 없음/형식 오류로 제외 {result['skipped_invalid']}건")
+        if not valid:
+            return result
+
+        conn = self.db_manager_write.connection
+        try:
+            with conn.cursor() as cursor:
+                # ② 기존 ID / PLAN_ID 조회
+                cursor.execute(f"SELECT {spec.id_col}, PLAN_ID FROM {spec.table}")
+                existing_ids = set()
+                existing_plan_ids = set()
+                for row_id, plan_id in cursor.fetchall():
+                    existing_ids.add((row_id or '').strip())
+                    existing_plan_ids.add((plan_id or '').strip())
+
+                # ③ 이미 적재된 사업 처리
+                already = {plan_id for _, plan_id, _, _ in valid if plan_id in existing_plan_ids}
+                if already:
+                    if self.replace:
+                        cursor.executemany(
+                            f"DELETE FROM {spec.table} WHERE RTRIM(PLAN_ID) = :1",
+                            [(plan_id,) for plan_id in sorted(already)]
+                        )
+                        result['deleted'] = cursor.rowcount or 0
+                        logger.info(f"   {spec.table}: 기존 데이터 교체 - PLAN_ID {len(already)}개의 기존 행 삭제")
+                    else:
+                        before = len(valid)
+                        valid = [v for v in valid if v[1] not in already]
+                        result['skipped_existing'] = before - len(valid)
+                        logger.warning(
+                            f"   ⚠️ {spec.table}: 이미 적재된 PLAN_ID {len(already)}개의 행 "
+                            f"{result['skipped_existing']}건 건너뜀 (다시 적재하려면 --replace 사용)"
+                        )
+
+                # ④ ID 생성 (기존 최대 순번 다음부터)
+                id_pattern = re.compile(rf'^{spec.prefix}_\d{{4}}_(\d+)$')
+                max_seq = 0
+                for existing_id in existing_ids:
+                    m = id_pattern.match(existing_id)
+                    if m:
+                        max_seq = max(max_seq, int(m.group(1)))
+
+                bind_rows = []
+                seq = max_seq
+                for record, plan_id, year, order in valid:
+                    seq += 1
+                    row_id = self._generate_id(spec.prefix, year, seq)
+                    while row_id.strip() in existing_ids:  # 형식이 달라 순번 계산에서 빠진 ID와의 충돌 방지
+                        seq += 1
+                        row_id = self._generate_id(spec.prefix, year, seq)
+                    bind_rows.append(spec.to_bind(record, row_id, _pad_id(plan_id), year, order))
+
+                # ⑤ 일괄 INSERT
+                if bind_rows:
+                    cursor.executemany(spec.insert_sql, bind_rows, batcherrors=True)
+                    errors = cursor.getbatcherrors() or []
+                    result['failed'] = len(errors)
+                    result['loaded'] = len(bind_rows) - len(errors)
+                    if errors:
+                        logger.warning(f"   ⚠️ {spec.table}: INSERT 실패 {len(errors)}건 (앞의 5건)")
+                        for error in errors[:5]:
+                            logger.warning(f"      - 행 {getattr(error, 'offset', '?')}: {getattr(error, 'message', error)}")
+
+            # ⑥ 커밋
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+        return result
 
     def _generate_matching_report(self, plan_data: List[Dict]):
-        """매칭 리포트 생성"""
+        """매칭 리포트 생성 (0건이어도 헤더와 함께 항상 새로 씀)"""
         report_dir = self.csv_dir / "matching_reports"
         report_dir.mkdir(exist_ok=True)
-        
+
         matched_records = []
         unmatched_records = []
-        
+
         for idx, record in enumerate(plan_data):
             plan_id = record.get('PLAN_ID', '')
             year = record.get('YEAR')
             biz_nm = record.get('BIZ_NM', '')
             detail_biz_nm = record.get('DETAIL_BIZ_NM', '')
-            
+
             if plan_id and not plan_id.startswith('TEMP_'):
                 matched_records.append({
                     'csv_index': idx + 1,
@@ -466,21 +440,19 @@ class OracleDirectLoader:
                     'reason': '매칭실패-신규사업'
                 })
                 self.load_stats['unmatched'] += 1
-        
+
         # 매칭 리포트 저장
-        if matched_records:
-            with open(report_dir / "matching_report.csv", 'w', newline='', encoding='utf-8-sig') as f:
-                writer = csv.DictWriter(f, fieldnames=['csv_index', 'year', 'biz_nm', 'detail_biz_nm', 'plan_id', 'status'])
-                writer.writeheader()
-                writer.writerows(matched_records)
-        
+        with open(report_dir / "matching_report.csv", 'w', newline='', encoding='utf-8-sig') as f:
+            writer = csv.DictWriter(f, fieldnames=['csv_index', 'year', 'biz_nm', 'detail_biz_nm', 'plan_id', 'status'])
+            writer.writeheader()
+            writer.writerows(matched_records)
+
         # 매칭 실패 리포트 저장
-        if unmatched_records:
-            with open(report_dir / "unmatched_records.csv", 'w', newline='', encoding='utf-8-sig') as f:
-                writer = csv.DictWriter(f, fieldnames=['csv_index', 'year', 'biz_nm', 'detail_biz_nm', 'plan_id', 'reason'])
-                writer.writeheader()
-                writer.writerows(unmatched_records)
-        
+        with open(report_dir / "unmatched_records.csv", 'w', newline='', encoding='utf-8-sig') as f:
+            writer = csv.DictWriter(f, fieldnames=['csv_index', 'year', 'biz_nm', 'detail_biz_nm', 'plan_id', 'reason'])
+            writer.writeheader()
+            writer.writerows(unmatched_records)
+
         logger.info(f"📊 매칭 리포트 생성: {report_dir}")
         logger.info(f"   - 매칭 성공: {len(matched_records)}건")
         logger.info(f"   - 매칭 실패: {len(unmatched_records)}건")
@@ -490,69 +462,73 @@ class OracleDirectLoader:
         logger.info("\n" + "=" * 80)
         logger.info("🚀 매칭 기반 데이터 적재 시작")
         logger.info("=" * 80)
-        
-        # 1. 기존 PLAN_DATA 로드
-        self._load_existing_plan_data()
-        
-        # 2. TB_PLAN_DATA 복사 (BICS → BICS_DEV)
+
+        # 1. TB_PLAN_DATA 복사 (BICS → BICS_DEV, 없는 PLAN_ID만)
         self._copy_plan_data_to_dev()
-        
-        # 3. CSV 파일 읽기
+
+        # 2. CSV 파일 읽기
         plan_data = self._read_csv("TB_PLAN_DATA.csv")
-        budgets = self._read_csv("TB_PLAN_BUDGET.csv")
-        schedules = self._read_csv("TB_PLAN_SCHEDULE.csv")
-        performances = self._read_csv("TB_PLAN_PERFORMANCE.csv")
-        achievements = self._read_csv("TB_PLAN_ACHIEVEMENTS.csv")
-        
+        child_records = {spec.table: self._read_csv(spec.csv_file) for spec in CHILD_TABLES}
+
         logger.info(f"\n📂 CSV 파일 로드:")
         logger.info(f"   - TB_PLAN_DATA: {len(plan_data)}건")
-        logger.info(f"   - TB_PLAN_BUDGET: {len(budgets)}건")
-        logger.info(f"   - TB_PLAN_SCHEDULE: {len(schedules)}건")
-        logger.info(f"   - TB_PLAN_PERFORMANCE: {len(performances)}건")
-        logger.info(f"   - TB_PLAN_ACHIEVEMENTS: {len(achievements)}건")
-        
-        # 4. 매칭 리포트 생성
+        for table, records in child_records.items():
+            logger.info(f"   - {table}: {len(records)}건")
+
+        # 3. 매칭 리포트 생성
         self._generate_matching_report(plan_data)
-        
-        # 5. 하위 테이블 적재
-        logger.info("\n📥 하위 테이블 적재 중...")
-        
-        budget_count = self._load_budget(budgets)
-        self.load_stats['records_by_table']['TB_PLAN_BUDGET'] = budget_count
-        logger.info(f"   ✅ TB_PLAN_BUDGET: {budget_count}건")
-        
-        schedule_count = self._load_schedule(schedules)
-        self.load_stats['records_by_table']['TB_PLAN_SCHEDULE'] = schedule_count
-        logger.info(f"   ✅ TB_PLAN_SCHEDULE: {schedule_count}건")
-        
-        performance_count = self._load_performance(performances)
-        self.load_stats['records_by_table']['TB_PLAN_PERFORMANCE'] = performance_count
-        logger.info(f"   ✅ TB_PLAN_PERFORMANCE: {performance_count}건")
-        
-        achievement_count = self._load_achievements(achievements)
-        self.load_stats['records_by_table']['TB_PLAN_ACHIEVEMENTS'] = achievement_count
-        logger.info(f"   ✅ TB_PLAN_ACHIEVEMENTS: {achievement_count}건")
-        
-        # 6. 총 적재 레코드 계산
-        self.load_stats['total_records'] = (
-            budget_count + schedule_count + performance_count + achievement_count
-        )
-        
+
+        # 4. 하위 테이블 적재
+        logger.info(f"\n📥 하위 테이블 적재 중... (replace={'예' if self.replace else '아니오'})")
+        stats = self.load_stats
+        for spec in CHILD_TABLES:
+            result = self._load_child_table(spec, child_records[spec.table])
+            stats['records_by_table'][spec.table] = result['loaded']
+            stats['details_by_table'][spec.table] = result
+            for key in ('skipped_unmatched', 'skipped_invalid', 'skipped_existing', 'deleted', 'failed'):
+                stats[key] += result[key]
+            logger.info(
+                f"   ✅ {spec.table}: 적재 {result['loaded']}건 / 건너뜀(미매칭 {result['skipped_unmatched']}, "
+                f"기존 {result['skipped_existing']}, 연도오류 {result['skipped_invalid']}) / 실패 {result['failed']}건"
+            )
+
+        # 5. 총 적재 레코드 계산
+        stats['total_records'] = sum(stats['records_by_table'].values())
+
         logger.info("\n" + "=" * 80)
-        logger.info(f"✅ 적재 완료: 총 {self.load_stats['total_records']}건")
+        logger.info(f"✅ 적재 완료: 총 {stats['total_records']}건 "
+                    f"(건너뜀 {stats['skipped_unmatched'] + stats['skipped_existing'] + stats['skipped_invalid']}건, "
+                    f"실패 {stats['failed']}건)")
         logger.info("=" * 80)
 
 
 if __name__ == "__main__":
-    # 테스트 실행
-    from config import ORACLE_CONFIG, ORACLE_CONFIG_DEV, NORMALIZED_OUTPUT_GOVERNMENT_DIR
-    
-    loader = OracleDirectLoader(
-        db_config_read=ORACLE_CONFIG,
-        db_config_write=ORACLE_CONFIG_DEV,
-        csv_dir=str(NORMALIZED_OUTPUT_GOVERNMENT_DIR)
+    import argparse
+    from config import ORACLE_CONFIG_READ, ORACLE_CONFIG_WRITE, NORMALIZED_OUTPUT_GOVERNMENT_DIR, missing_db_settings
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s - %(levelname)s - %(message)s'
     )
-    
+
+    parser = argparse.ArgumentParser(description='정규화된 CSV를 BICS_DEV 하위 테이블에 적재')
+    parser.add_argument('--replace', action='store_true',
+                        help='이미 적재된 사업(PLAN_ID)의 하위 데이터를 지우고 다시 적재')
+    args = parser.parse_args()
+
+    missing = missing_db_settings()
+    if missing:
+        print(f"❌ DB 비밀번호 환경변수가 설정되지 않았습니다: {', '.join(missing)}")
+        print("   .env.example을 복사해 .env를 만들고 값을 채우세요.")
+        raise SystemExit(1)
+
+    loader = OracleDirectLoader(
+        db_config_read=ORACLE_CONFIG_READ,
+        db_config_write=ORACLE_CONFIG_WRITE,
+        csv_dir=str(NORMALIZED_OUTPUT_GOVERNMENT_DIR),
+        replace=args.replace,
+    )
+
     try:
         loader.connect()
         loader.load_with_matching()

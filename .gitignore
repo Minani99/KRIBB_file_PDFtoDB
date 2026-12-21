@@ -51,6 +51,7 @@ desktop.ini
 *_backup.*
 check_*.py
 test_*.py
+!tests/test_*.py
 !test_queries.sql
 
 # 문서 (중복/임시)

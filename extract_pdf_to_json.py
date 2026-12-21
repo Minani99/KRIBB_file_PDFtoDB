@@ -3,17 +3,13 @@ PDF에서 테이블과 텍스트를 추출하여 JSON으로 변환하는 모듈
 정부/공공기관 문서 구조에 최적화
 """
 import json
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 from datetime import datetime
 import logging
 import re
 
-# 로깅 설정
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
 logger = logging.getLogger(__name__)
 
 try:
@@ -23,12 +19,8 @@ except ImportError:
     PDF_AVAILABLE = False
     logger.warning("pdfplumber not installed. Using sample data mode.")
 
-try:
-    import PyPDF2
-    PYPDF2_AVAILABLE = True
-except ImportError:
-    PYPDF2_AVAILABLE = False
-    logger.warning("PyPDF2 not installed. CID font fallback disabled.")
+# 이 페이지 수 미만이면 workers>1이어도 순차 처리 (프로세스 기동 비용이 더 큼)
+MIN_PAGES_FOR_PARALLEL = 20
 
 
 class GovernmentPDFExtractor:
@@ -36,6 +28,14 @@ class GovernmentPDFExtractor:
     
     # CID 패턴 (정규식)
     CID_PATTERN = re.compile(r'\(cid:\d+\)')
+
+    # 카테고리 패턴 (클래스 로드 시 한 번만 컴파일)
+    # 판정 순서: overview → performance → plan, 먼저 매칭된 카테고리가 승리
+    CATEGORY_PATTERNS = {
+        'overview': [re.compile(p) for p in (r'\(1\)', r'사업개요', r'사업목표', r'주관기관')],
+        'performance': [re.compile(p) for p in (r'\(2\)', r'추진실적', r'성과지표', r'특허', r'논문')],
+        'plan': [re.compile(p) for p in (r'\(3\)', r'추진계획', r'일정', r'예산', r'사업비')],
+    }
 
     def __init__(self, pdf_path: str = None, output_dir: str = None):
         """
@@ -56,13 +56,6 @@ class GovernmentPDFExtractor:
             self.output_dir = Path(output_dir)
 
         self.output_dir.mkdir(exist_ok=True)
-        
-        # 카테고리 패턴
-        self.category_patterns = {
-            'overview': [r'\(1\)', r'사업개요', r'사업목표', r'주관기관'],
-            'performance': [r'\(2\)', r'추진실적', r'성과지표', r'특허', r'논문'],
-            'plan': [r'\(3\)', r'추진계획', r'일정', r'예산', r'사업비']
-        }
         
         # 추출 통계
         self.stats = {
@@ -101,11 +94,10 @@ class GovernmentPDFExtractor:
 
     def _extract_text_with_fallback(self, page) -> str:
         """
-        CID 폰트 대응 텍스트 추출 (다중 방식 시도)
+        CID 폰트 대응 텍스트 추출
 
         1. pdfplumber 기본 추출
-        2. CID 정리 후 반환
-        3. PyPDF2 fallback (옵션)
+        2. CID 코드가 많으면 정리 후 반환
 
         Args:
             page: pdfplumber page 객체
@@ -131,8 +123,37 @@ class GovernmentPDFExtractor:
 
         return text
 
-    def extract(self) -> Dict[str, Any]:
-        """PDF에서 데이터 추출"""
+    @staticmethod
+    def _release_page(page) -> None:
+        """페이지 처리 후 pdfplumber 페이지 캐시(레이아웃/객체) 해제 - 대용량 PDF 메모리 절약"""
+        close = getattr(page, 'close', None) or getattr(page, 'flush_cache', None)
+        if close:
+            try:
+                close()
+            except Exception as e:  # 캐시 해제 실패는 결과에 영향 없음
+                logger.debug(f"페이지 캐시 해제 실패: {e}")
+
+    def _extract_pages(self, pdf, start: int = 0, end: Optional[int] = None) -> List[Dict[str, Any]]:
+        """열린 PDF에서 [start, end) 구간 페이지 처리 (페이지 번호는 1부터)"""
+        pages = []
+        end = len(pdf.pages) if end is None else end
+        for idx in range(start, end):
+            page = pdf.pages[idx]
+            try:
+                page_data = self._process_page(page, idx + 1)
+            finally:
+                self._release_page(page)
+            if page_data:
+                pages.append(page_data)
+        return pages
+
+    def extract(self, workers: int = 1) -> Dict[str, Any]:
+        """
+        PDF에서 데이터 추출
+
+        Args:
+            workers: 페이지 병렬 처리 프로세스 수 (1이면 순차 처리, 기존 동작)
+        """
         if not PDF_AVAILABLE:
             logger.error("pdfplumber가 설치되지 않았습니다. 'pip install pdfplumber' 실행하세요.")
             raise ImportError("pdfplumber not installed")
@@ -155,13 +176,16 @@ class GovernmentPDFExtractor:
             }
             
             with pdfplumber.open(self.pdf_path) as pdf:
-                result["metadata"]["total_pages"] = len(pdf.pages)
-                self.stats['total_pages'] = len(pdf.pages)
-                
-                for page_num, page in enumerate(pdf.pages, 1):
-                    page_data = self._process_page(page, page_num)
-                    if page_data:
-                        result["pages"].append(page_data)
+                total_pages = len(pdf.pages)
+                result["metadata"]["total_pages"] = total_pages
+                self.stats['total_pages'] = total_pages
+
+                use_parallel = workers > 1 and total_pages >= MIN_PAGES_FOR_PARALLEL
+                if not use_parallel:
+                    result["pages"] = self._extract_pages(pdf)
+
+            if use_parallel:
+                result["pages"] = self._extract_parallel(total_pages, workers)
                 
             self._print_statistics()
             
@@ -176,6 +200,34 @@ class GovernmentPDFExtractor:
         except Exception as e:
             logger.error(f"PDF 추출 실패: {e}")
             raise
+
+    def _extract_parallel(self, total_pages: int, workers: int) -> List[Dict[str, Any]]:
+        """
+        연속된 페이지 구간을 프로세스별로 나눠 처리한 뒤 페이지 순서대로 합침
+        (통계의 내역사업 목록도 순차 처리와 같은 순서가 되도록 구간 순서대로 병합)
+        """
+        n_chunks = min(total_pages, workers * 2)  # 구간을 조금 잘게 나눠 부하 분산
+        size = -(-total_pages // n_chunks)  # 올림 나눗셈
+        ranges = [(s, min(s + size, total_pages)) for s in range(0, total_pages, size)]
+        logger.info(f"⚡ 페이지 병렬 처리: {len(ranges)}개 구간, 프로세스 {workers}개")
+
+        pages: List[Dict[str, Any]] = []
+        with ProcessPoolExecutor(max_workers=workers) as executor:
+            futures = [
+                executor.submit(_extract_page_range, str(self.pdf_path), str(self.output_dir), start, end)
+                for start, end in ranges
+            ]
+            # submit 순서(=페이지 순서)대로 결과 수집
+            for future in futures:
+                chunk_pages, chunk_stats = future.result()
+                pages.extend(chunk_pages)
+                self.stats['total_tables'] += chunk_stats['total_tables']
+                self.stats['total_rows'] += chunk_stats['total_rows']
+                self.stats['categories_found'].update(chunk_stats['categories_found'])
+                for sub_project in chunk_stats['sub_projects']:
+                    if sub_project not in self.stats['sub_projects']:
+                        self.stats['sub_projects'].append(sub_project)
+        return pages
 
     def _process_page(self, page, page_num: int) -> Dict[str, Any]:
         """페이지 처리"""
@@ -299,11 +351,9 @@ class GovernmentPDFExtractor:
         return table
     
     def _detect_category(self, text: str) -> Optional[str]:
-        """카테고리 감지"""
-        text_lower = text.lower()
-        
-        for category, patterns in self.category_patterns.items():
-            if any(re.search(pattern.lower(), text_lower) for pattern in patterns):
+        """카테고리 감지 (overview → performance → plan 순서, 첫 매칭 승)"""
+        for category, patterns in self.CATEGORY_PATTERNS.items():
+            if any(pattern.search(text) for pattern in patterns):
                 return category
         
         return None
@@ -324,7 +374,7 @@ class GovernmentPDFExtractor:
         return None
     
     def _detect_year(self) -> int:
-        """문서 연도 감지"""
+        """문서 연도 감지 (파일명의 20XX)"""
         current_year = datetime.now().year
         
         if self.pdf_path and self.pdf_path.stem:
@@ -333,6 +383,11 @@ class GovernmentPDFExtractor:
             if year_match:
                 return int(year_match.group(1))
         
+        logger.warning(
+            f"⚠️ 파일명에서 연도(20XX)를 찾지 못해 현재 연도({current_year})를 문서 연도로 사용합니다: "
+            f"{self.pdf_path.name if self.pdf_path else '(경로 없음)'} "
+            f"- 파일명에 연도를 넣으면 성과/계획 연도가 정확해집니다."
+        )
         return current_year
     
     def _is_number(self, text: str) -> bool:
@@ -340,7 +395,7 @@ class GovernmentPDFExtractor:
         try:
             float(str(text).replace(',', '').replace('건', '').replace('편', '').strip())
             return True
-        except:
+        except ValueError:
             return False
     
     def _print_statistics(self):
@@ -356,13 +411,35 @@ class GovernmentPDFExtractor:
         """)
 
 
-def extract_pdf_to_json(pdf_path: str, output_dir: str = None) -> Dict[str, Any]:
+def _extract_page_range(pdf_path: str, output_dir: str, start: int, end: int) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    (병렬 처리 워커) PDF를 따로 열어 [start, end) 구간 페이지만 처리
+
+    Windows(spawn)에서도 피클링되도록 모듈 최상위 함수로 둔다.
+
+    Returns:
+        (페이지 데이터 리스트, 구간 통계)
+    """
+    extractor = GovernmentPDFExtractor(pdf_path, output_dir)
+    with pdfplumber.open(pdf_path) as pdf:
+        pages = extractor._extract_pages(pdf, start, end)
+    stats = {
+        'total_tables': extractor.stats['total_tables'],
+        'total_rows': extractor.stats['total_rows'],
+        'categories_found': sorted(extractor.stats['categories_found']),
+        'sub_projects': list(extractor.stats['sub_projects']),
+    }
+    return pages, stats
+
+
+def extract_pdf_to_json(pdf_path: str, output_dir: str = None, workers: int = 1) -> Dict[str, Any]:
     """
     PDF를 JSON으로 변환하는 메인 함수
     
     Args:
         pdf_path: PDF 파일 경로 (필수)
         output_dir: 출력 디렉토리 (None이면 config.OUTPUT_DIR 사용)
+        workers: 페이지 병렬 처리 프로세스 수 (기본 1 = 순차 처리)
 
     Returns:
         추출된 JSON 데이터
@@ -379,19 +456,25 @@ def extract_pdf_to_json(pdf_path: str, output_dir: str = None) -> Dict[str, Any]
             output_dir = "output"
 
     extractor = GovernmentPDFExtractor(pdf_path, output_dir)
-    return extractor.extract()
+    return extractor.extract(workers=workers)
 
 
 if __name__ == "__main__":
     # 테스트 실행
     import sys
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    )
     
     if len(sys.argv) < 2:
-        print("사용법: python extract_pdf_to_json.py <PDF파일경로>")
+        print("사용법: python extract_pdf_to_json.py <PDF파일경로> [workers]")
         sys.exit(1)
 
     pdf_file = sys.argv[1]
-    result = extract_pdf_to_json(pdf_file)
+    n_workers = int(sys.argv[2]) if len(sys.argv) > 2 else 1
+    result = extract_pdf_to_json(pdf_file, workers=n_workers)
 
     if result:
         print(f"\n✅ 추출 완료! 페이지: {len(result['pages'])}개")

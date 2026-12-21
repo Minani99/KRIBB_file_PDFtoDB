@@ -1,233 +1,385 @@
-# 생명공학육성시행계획 PDF → Oracle DB 처리 시스템
+# 생명공학육성시행계획 PDF → Oracle DB 적재 도구
 
-정부 생명공학육성시행계획 PDF 파일을 자동으로 파싱하여 정규화된 CSV를 생성하고, 기존 BICS DB와 매칭하여 Oracle DB에 적재하는 통합 시스템입니다.
+## 1. 한눈에 보기
 
-## 시스템 개요
+이 프로그램은 정부가 해마다 내는 생명공학육성시행계획 PDF를 읽어 사업별 예산·일정·성과·대표성과를 뽑아냅니다.
+뽑아낸 사업은 회사 Oracle DB(BICS)에 이미 등록되어 있는 사업과 이름으로 짝을 짓고, 짝이 맞은 사업의 데이터만 BICS_DEV의 하위 테이블 4개(`TB_PLAN_BUDGET`, `TB_PLAN_SCHEDULE`, `TB_PLAN_PERFORMANCE`, `TB_PLAN_ACHIEVEMENTS`)에 넣습니다.
+중간 결과는 JSON과 CSV 파일로 남기므로 DB에 넣기 전에 사람이 눈으로 확인할 수 있습니다.
+명령 한 줄(`python main.py`)로 실행하거나, 브라우저 화면(Streamlit)에서 파일을 올려 실행합니다.
 
+## 2. 어떤 PDF를 다루나
+
+대상은 「생명공학육성시행계획」 같은 연도별 정부 문서입니다. 문서는 부처별로 세부사업이 있고, 세부사업 아래에 내역사업이 있는 구조입니다.
+
+- 세부사업: 부처 예산 단위의 상위 사업입니다. 예: `바이오·의료기술개발`
+- 내역사업: 세부사업 아래의 하위 사업입니다. 이 프로그램이 데이터를 모으는 기본 단위입니다. 예: `신약개발 지원`
+
+내역사업마다 `(1) 사업개요`, `(2) 전년도 추진실적`, `(3) 당해연도 추진계획`이 반복됩니다. 프로그램은 다음과 같은 모양을 기대합니다.
+
+| 찾는 내용 | 문서에서 기대하는 모양 |
+|---|---|
+| 사업 이름 | 개요 표에 `세부사업명`, `내역사업명` 행(첫 칸이 항목명, 둘째 칸이 값). 표가 없으면 본문의 `세부사업명 ○○○` 형태 |
+| 부처명 | 본문의 `『과학기술정보통신부』`처럼 겹낫표 안의 글자 |
+| 기관·목표·내용 | 본문의 `○ 주관기관 : …`, `○ 관리기관 : …`, `○ 사업목표 …`, `○ 사업내용 …` |
+| 대표성과 | `① 대표성과` 제목 아래 `○`로 시작하는 항목들 |
+| 정량 성과 | 특허·논문, 기술이전, 국제협력, 인력양성 표 (마지막 행에 숫자) |
+| 일정 | `추진일정 \| 과제명 \| 세부일정` 형태의 표. 첫 열은 `1/4분기`, `연중` 같은 분기 표기 |
+| 사업비 | 첫 행에 `2022년 실적`, `2024년 계획`처럼 연도와 실적/계획이 있고, `구분` 열에 정부/민간/지방/기타가 있는 표 |
+
+꼭 지켜야 할 조건이 두 가지 있습니다.
+
+- 파일명에 연도 4자리(20XX)가 있어야 합니다. 예: `2024년도_생명공학육성시행계획.pdf`. 파일명의 연도가 문서 연도가 되고, 성과 연도는 그 전년도(2023), 계획 연도는 그 해(2024)로 처리합니다. 연도가 없으면 실행하는 날의 연도를 쓰고 경고를 남깁니다.
+- 글자를 드래그해 복사할 수 있는, 텍스트가 들어 있는 PDF여야 합니다. 스캔한 이미지 PDF는 글자 인식(OCR) 기능이 없어 처리하지 못합니다.
+
+## 3. 전체 흐름
+
+```mermaid
+flowchart LR
+    A["PDF<br/>input/"] -->|1단계| B["JSON<br/>output/"]
+    B -->|2단계| C["CSV<br/>normalized_output_government/"]
+    R[("BICS<br/>TB_PLAN_DATA")] -.->|PLAN_ID 찾기| C
+    C -->|3단계| D[("BICS_DEV<br/>하위 테이블 4개")]
+    R -.->|사업 목록 복사| D
 ```
-┌─────────────────────────────────────────────────────────────────────┐
-│                         처리 파이프라인                              │
-├─────────────────────────────────────────────────────────────────────┤
-│                                                                     │
-│   📄 PDF 파일      →    📋 JSON        →    📊 CSV         →    🗄️ Oracle DB │
-│   (input/)             (output/)           (normalized_        (BICS_DEV)     │
-│                                             output_government/)               │
-│                                                                     │
-│   extract_pdf_      normalize_          load_oracle_              │
-│   to_json.py        government_         direct.py                 │
-│                     standard.py                                    │
-└─────────────────────────────────────────────────────────────────────┘
+
+| 단계 | 담당 파일 | 입력 | 출력 | 저장 위치 |
+|---|---|---|---|---|
+| 1. PDF → JSON | `extract_pdf_to_json.py` | PDF | 페이지별 글자와 표 | `output/파일명.json` |
+| 2. JSON → CSV | `normalize_government_standard.py` | JSON, BICS의 사업 목록 | 테이블 모양의 CSV 6개 | `normalized_output_government/*.csv` |
+| 3. CSV → DB | `load_oracle_direct.py` | CSV | DB 행, 매칭 리포트 | BICS_DEV, `normalized_output_government/matching_reports/` |
+
+`main.py`가 이 세 단계를 순서대로 실행합니다. 중간 결과를 파일로 남기는 이유는 결과가 이상할 때 어느 단계에서 틀어졌는지 눈으로 확인하기 위해서입니다. 글자를 잘못 읽었으면 JSON에서, 표를 잘못 해석했으면 CSV에서 드러납니다.
+
+## 4. 단계별 동작 원리
+
+### 1단계: PDF → JSON (`extract_pdf_to_json.py`)
+
+pdfplumber(PDF에서 글자와 표를 꺼내는 파이썬 라이브러리)로 페이지마다 본문 글자 전체와 표를 꺼냅니다. 그다음 페이지마다 세 가지 일을 합니다.
+
+첫째, 페이지의 종류(category)를 키워드로 정합니다. 아래 순서대로 검사해 먼저 걸린 하나만 붙이고, 아무것도 걸리지 않으면 비워 둡니다.
+
+| 종류 | 이 글자가 하나라도 있으면 |
+|---|---|
+| `overview` (사업개요) | `(1)`, `사업개요`, `사업목표`, `주관기관` |
+| `performance` (추진실적) | `(2)`, `추진실적`, `성과지표`, `특허`, `논문` |
+| `plan` (추진계획) | `(3)`, `추진계획`, `일정`, `예산`, `사업비` |
+
+둘째, 이 페이지가 어느 내역사업에 속하는지 찾습니다. 본문의 `내역사업명:` 다음 글자를 먼저 보고(`◦`로 시작해 `기술개발`·`연구개발`·`사업`으로 끝나는 줄도 내역사업명으로 봅니다), 없으면 첫 칸에 `내역사업`이 들어간 표 행의 둘째 칸을 씁니다.
+
+셋째, 표를 다듬습니다. 빈 행을 지우고, 글꼴 문제로 생기는 `(cid:123)` 같은 깨진 글자 코드를 지우고, `정 부`처럼 두 글자 사이에 낀 공백을 없애 `정부`로 만듭니다.
+
+결과 JSON은 다음과 같은 모양입니다(내용은 줄였습니다).
+
+```json
+{
+  "metadata": {
+    "source_file": "2024년도_생명공학육성시행계획.pdf",
+    "document_year": 2024,
+    "total_pages": 812
+  },
+  "pages": [
+    {
+      "page_number": 15,
+      "category": "overview",
+      "sub_project": "신약개발 지원",
+      "full_text": "『과학기술정보통신부』\n(1) 사업개요\n○ 주관기관 : ...",
+      "tables": [
+        { "table_number": 1, "data": [["세부사업명", "바이오·의료기술개발"], ["내역사업명", "신약개발 지원"]] }
+      ]
+    }
+  ]
+}
 ```
 
-## 핵심 기능
+### 2단계: JSON → CSV (`normalize_government_standard.py`)
 
-### 1. PDF → JSON 추출 (`extract_pdf_to_json.py`)
-- **pdfplumber** 기반 테이블 및 텍스트 추출
-- 페이지별 내역사업 자동 구분
-- 3가지 카테고리 자동 분류: `overview`, `plan`, `performance`
-- 폰트 문제 없이 안정적 추출
+이 단계를 코드에서는 정규화라고 부릅니다. 여기서 정규화란 PDF에서 꺼낸 글과 표를 DB 테이블과 같은 행·열 모양으로 정리하는 일을 뜻합니다.
 
-### 2. JSON → CSV 정규화 (`normalize_government_standard.py`)
-- **스마트 PLAN_ID 매칭**: BICS DB의 기존 데이터와 자동 매칭
-  - 완전 일치 → 정규화 일치 → 교차 일치 → 유사도 매칭
-- **5개 정규화 테이블 생성**:
-  | 테이블명 | 설명 |
-  |---------|------|
-  | `TB_PLAN_DATA.csv` | 내역사업 메인 (부처, 사업명, 예산 등) |
-  | `TB_PLAN_BUDGET.csv` | 연도별 예산 상세 (실적/계획) |
-  | `TB_PLAN_SCHEDULE.csv` | 세부 일정 (분기별) |
-  | `TB_PLAN_PERFORMANCE.csv` | 성과 상세 (특허, 논문, 인력) |
-  | `TB_PLAN_ACHIEVEMENTS.csv` | 대표성과 |
+프로그램은 페이지를 앞에서부터 차례로 읽으면서 "지금 어느 내역사업을 읽는 중인지"를 기억합니다. 페이지에서 새 내역사업을 만나면 그 사업의 PLAN_ID(DB에서 사업 하나를 가리키는 고유 번호)를 찾고(5절), 이후 페이지의 표는 다음 내역사업이 나올 때까지 모두 그 사업의 것으로 처리합니다. 새 사업으로 등록하려면 그 페이지에 세부사업명이 있어야 합니다.
 
-### 3. CSV → Oracle DB 적재 (`load_oracle_direct.py`)
-- **2개 DB 연결 구조**:
-  - `BICS` (읽기): 기존 TB_PLAN_DATA 조회 및 PLAN_ID 매칭
-  - `BICS_DEV` (쓰기): 하위 테이블 적재
-- FK 제약조건 자동 처리
-- 매칭 리포트 자동 생성
+페이지 종류와 표의 첫 행(헤더)에 따라 다음과 같이 나눠 담습니다.
 
-## 설치
+| 어디서 | 무엇을 | 어떻게 | 결과 CSV |
+|---|---|---|---|
+| `performance` 페이지 중 첫 행에 `사업비`가 있거나 `구분`·`실적`·`계획`이 모두 있는 표, `plan` 페이지 중 첫 행에 `예산`이나 `사업비`가 있는 표 | 사업비 | 연도·실적/계획마다 한 행. `구분` 열의 정부/민간/지방/기타를 각 금액 컬럼에 더하고 소계·합계·총계 행은 뺌. 금액은 표에 적힌 단위 그대로 | `TB_PLAN_BUDGET.csv` |
+| `plan` 페이지 중 첫 행에 `일정`·`분기`·`추진`이 있는 표 | 일정 | 세부일정에 `'24.1월~3월`, `1월~3월` 같은 월 표기가 있으면 그 기간을 쓰고, 없으면 `1/4분기`, `1/4분기~2/4분기`, `연중` 같은 분기 표기로 시작일·종료일 계산. `연중`은 분기 4개 행. 어느 표기도 없으면 그 해 1월 1일~12월 31일 | `TB_PLAN_SCHEDULE.csv` |
+| `performance` 페이지의 그 밖의 표 | 정량 성과 | 표 종류를 첫 행으로 구분하고 마지막 행의 숫자를 열 순서대로 읽어 0보다 큰 값만 한 행씩 저장(아래 참고). 연도는 전년도 | `TB_PLAN_PERFORMANCE.csv` |
+| `performance` 페이지 본문의 `추진실적`·`주요성과` 아래 글머리 항목 | 정성 실적 | 글자 그대로 저장(`PERFORMANCE_TYPE`=`정성적실적`). 연도는 문서 연도 | `TB_PLAN_PERFORMANCE.csv` |
+| 모든 페이지 본문의 `① 대표성과` 아래 `○` 항목 | 대표성과 | 항목마다 한 행, 순서 번호를 붙임. 10자 이하 항목은 버림. 연도는 전년도 | `TB_PLAN_ACHIEVEMENTS.csv` |
+| `overview` 페이지 | 사업 기본정보 | 부처명(『 』 안), 주관기관, 관리기관, 사업목표, 사업내용, 대표분야와 비중 등 | `TB_PLAN_DATA.csv` |
 
-### 1. 필수 요구사항
-- Python 3.11+
-- Oracle Database 11g+ (BICS, BICS_DEV 스키마)
+정량 성과 표는 다음 네 가지를 알아봅니다.
 
-### 2. 패키지 설치
-```bash
+- 특허·논문: 첫 행에 `특허성과`와 `논문성과`가 함께 있고 4행 이상인 표. 특허 국내출원/국내등록/국외출원/국외등록(건), 논문 IF20이상/IF10이상/SCIE/비SCIE(편)
+- 기술이전: 첫 행에 `기술이전` 또는 `기술료`. 기술지도·기술이전(건), 기술료(백만원)
+- 국제협력: 첫 행에 `국제협력` 또는 `해외연구자`. 해외연구자유치·국내연구자파견(명), 국제학술회의개최(건)
+- 인력양성: 첫 행에 `학위배출` 또는 `박사`. 박사배출·석사배출·연구과제참여인력(명)
+
+마지막으로 사업마다 예산·일정을 모아 `TB_PLAN_DATA.csv`의 요약 칸을 채웁니다. 총 연구비(모든 연도 합계), 당해연도 연구비, 실적·계획 비용, 연구기간(예산 표의 첫 연도~마지막 연도), 사업 시작일·종료일(일정의 가장 이른 날~가장 늦은 날)입니다. `raw_data.csv`에는 처리한 페이지와 표의 원본을 그대로 남겨 대조용으로 씁니다.
+
+### 3단계: CSV → DB (`load_oracle_direct.py`)
+
+6절에서 설명합니다.
+
+## 5. PLAN_ID 매칭
+
+PDF에는 사업 번호가 없고 사업 이름만 있습니다. 반면 DB(BICS)의 `TB_PLAN_DATA`에는 사업 목록과 PLAN_ID가 이미 들어 있습니다. 하위 테이블의 행은 반드시 PLAN_ID를 달고 있어야 하므로, PDF의 `(연도, 세부사업명, 내역사업명)`으로 같은 연도의 DB 사업(`DELETE_YN = 'N'`인 것) 중에서 짝을 찾습니다. 비교할 때 DB의 `BIZ_NM`을 세부사업명, `DETAIL_BIZ_NM`을 내역사업명으로 봅니다.
+
+매칭은 2단계(JSON → CSV)에서 BICS에 읽기 전용으로 접속해 수행합니다. 위 단계부터 차례로 시도하고, 맞는 것이 나오면 거기서 멈춥니다.
+
+| 단계 | 조건 | 점수 | 로그 표기 |
+|---|---|---|---|
+| ① | 세부사업명과 내역사업명이 글자 그대로(앞뒤 공백만 무시) 일치 | 100 | `완전일치` |
+| ② | 괄호, 가운뎃점(`·`), 슬래시, 하이픈, 따옴표, 공백을 없앤 뒤 일치 | 99 | `정규화일치` |
+| ③ | 세부사업명과 내역사업명이 서로 바뀐 채 일치 | 98 | `교차일치` |
+| ③ | 내역사업명만 일치 | 95 | `DETAIL일치` |
+| ③ | (PDF 쪽 내역사업명이 비었을 때) 세부사업명만 일치 | 93 | `BIZ일치` |
+| ④ | 글자 유사도(fuzzywuzzy, 0~100점) 기준 두 이름 모두 80점 이상이면 두 점수의 평균 | 80~100 | `유사도(BIZ:…+DETAIL:…)=…` |
+| ④ | 또는 내역사업명만 90점 이상이면 그 점수 | 90~100 | `DETAIL고유사도(…)` |
+
+③은 같은 연도의 DB 사업을 DB에서 읽은 순서대로 보면서 세 조건 중 하나라도 맞는 첫 사업을 고릅니다. ④는 같은 연도의 모든 사업과 비교해 점수가 가장 높은 사업을 고릅니다. 점수와 표기는 실행 로그의 `[OK]`, `[PARTIAL]` 줄에 나옵니다.
+
+어디에도 걸리지 않으면 `TEMP_2024_0003` 같은 임시 ID(`TEMP_연도_순번`)를 붙이고, 이 사업의 데이터는 DB에 넣지 않습니다. 대개 그해 새로 생긴 사업이거나 PDF와 DB의 이름이 많이 다른 경우입니다. `unmatched_records.csv`에서 확인한 뒤 BICS에 사업을 등록하거나 이름을 맞추고 다시 실행하면 됩니다.
+
+주의할 점이 있습니다. 같은 연도에 같은 내역사업명이 여러 세부사업 아래 있으면 ③의 `DETAIL일치`가 엉뚱한 사업에 붙을 수 있습니다. 한 PLAN_ID가 두 사업 이상에 배정되면 `같은 PLAN_ID …가 사업 N건에 배정됨` 경고가 나오므로 `matching_report.csv`와 함께 확인하십시오. 또 현재 흐름에서는 PDF에 내역사업명이 없으면 세부사업명을 내역사업명 자리에도 넣기 때문에 `BIZ일치`는 사실상 쓰이지 않습니다.
+
+## 6. DB에 무엇이 어떻게 들어가나
+
+DB 계정은 두 개를 씁니다.
+
+- BICS(읽기용): 조회만 합니다. 매칭에 쓸 사업 목록을 읽고, BICS_DEV로 복사할 사업 목록의 원본으로 씁니다.
+- BICS_DEV(쓰기용): 실제로 데이터를 넣는 곳입니다.
+
+적재는 다음 순서로 진행합니다.
+
+1. BICS의 `TB_PLAN_DATA`(`DELETE_YN = 'N'`) 중 BICS_DEV에 없는 PLAN_ID의 사업만 복사합니다. 하위 테이블이 FK(외래 키: 하위 테이블의 PLAN_ID는 반드시 `TB_PLAN_DATA`에 있는 값이어야 한다는 DB 규칙)로 이 테이블을 참조하기 때문입니다. 복사가 실패해도 오류 로그만 남기고 다음 순서로 넘어갑니다.
+2. 매칭 리포트를 씁니다. `normalized_output_government/matching_reports/matching_report.csv`(짝을 찾은 사업)와 `unmatched_records.csv`(`TEMP_` 사업)입니다.
+3. 하위 테이블 4개에 INSERT합니다. 테이블마다 따로 커밋합니다.
+
+| 테이블 | 내용 | ID 형식 | 들어가는 컬럼 |
+|---|---|---|---|
+| `TB_PLAN_BUDGET` | 연도별 사업비 | `BUD_연도_일련번호` | `BUDGET_ID`, `PLAN_ID`, `BUDGET_YEAR`, `CATEGORY`(실적/계획), `TOTAL_AMOUNT`, `GOV_AMOUNT`, `PRIVATE_AMOUNT`, `LOCAL_AMOUNT`, `ETC_AMOUNT` |
+| `TB_PLAN_SCHEDULE` | 추진 일정 | `SCH_연도_일련번호` | `SCHEDULE_ID`, `PLAN_ID`, `SCHEDULE_YEAR`, `QUARTER`, `TASK_NAME`, `TASK_CONTENT`, `START_DATE`, `END_DATE` |
+| `TB_PLAN_PERFORMANCE` | 정량·정성 성과 | `PRF_연도_일련번호` | `PERFORMANCE_ID`, `PLAN_ID`, `PERFORMANCE_YEAR`, `PERFORMANCE_TYPE`, `CATEGORY`, `VALUE`, `UNIT`, `ORIGINAL_TEXT` |
+| `TB_PLAN_ACHIEVEMENTS` | 대표성과 | `ACH_연도_일련번호` | `ACHIEVEMENT_ID`, `PLAN_ID`, `ACHIEVEMENT_YEAR`, `ACHIEVEMENT_ORDER`, `DESCRIPTION` |
+
+ID의 연도는 그 행의 연도 컬럼 값이고, 일련번호는 6자리입니다(예: `BUD_2024_000001`). ID와 PLAN_ID는 `CHAR(30)` 컬럼에 맞춰 뒤를 공백으로 채워 넣습니다.
+
+적재 규칙은 다음과 같습니다.
+
+- PLAN_ID가 비었거나 `TEMP_`로 시작하는 행은 넣지 않습니다. 연도 칸이 숫자가 아닌 행도 뺍니다.
+- 그 테이블에 같은 PLAN_ID의 행이 이미 있으면 그 사업의 행은 건너뜁니다. 그래서 같은 PDF를 두 번 돌려도 중복이 생기지 않습니다. `--replace`를 주면 그 사업의 기존 행을 지우고 다시 넣습니다.
+- ID 일련번호는 테이블에 이미 있는 가장 큰 번호 다음부터 매깁니다.
+- 일부 행의 INSERT가 실패해도 나머지는 들어갑니다. 실패 건수와 오류 메시지 앞 5건이 경고로 출력됩니다.
+- `TB_PLAN_DATA.csv`와 `raw_data.csv`는 DB에 넣지 않습니다. 확인용입니다.
+- 하위 테이블 4개는 BICS_DEV에 미리 만들어져 있어야 합니다. 이 저장소에는 테이블을 만드는 DDL(테이블 생성 SQL)이 없습니다.
+
+## 7. 예시로 따라가기
+
+아래 이름·숫자·ID는 설명을 위한 가상의 값입니다.
+
+파일 `2024년도_생명공학육성시행계획.pdf`에 세부사업 `바이오·의료기술개발`, 내역사업 `신약개발 지원`이 있고, 사업비 표는 추진실적(`performance`) 페이지에, 일정 표는 추진계획(`plan`) 페이지에 다음과 같이 있다고 하겠습니다. 추진실적 페이지에서는 첫 행에 `구분`·`실적`·`계획`이 모두 있으면 사업비 표로 읽습니다.
+
+```text
+구분 | 2022년 실적 | 2023년 실적 | 2024년 계획
+정부 |      1,000 |      1,200 |       1,500
+민간 |        100 |        120 |         150
+
+추진일정 | 과제명            | 세부일정
+1/4분기  | 과제 공고 및 선정 | '24.1월~3월
+```
+
+1단계 JSON에는 개요 페이지가 `"sub_project": "신약개발 지원"`, 표 `["세부사업명", "바이오·의료기술개발"]`, `["내역사업명", "신약개발 지원"]`로 기록됩니다.
+
+2단계에서 `(2024, 바이오·의료기술개발, 신약개발 지원)`으로 BICS를 찾아 PLAN_ID `2024015`를 얻었다고 하면, CSV에는 다음 행이 생깁니다.
+
+```text
+TB_PLAN_BUDGET.csv
+PLAN_ID  BUDGET_YEAR CATEGORY TOTAL_AMOUNT GOV_AMOUNT PRIVATE_AMOUNT
+2024015  2022        실적     1100.0       1000.0     100.0
+2024015  2023        실적     1320.0       1200.0     120.0
+2024015  2024        계획     1650.0       1500.0     150.0
+
+TB_PLAN_SCHEDULE.csv
+PLAN_ID  SCHEDULE_YEAR QUARTER  TASK_CONTENT                       START_DATE  END_DATE
+2024015  2024          1월~3월  과제 공고 및 선정 '24.1월~3월       2024-01-01  2024-03-31
+```
+
+일정은 세부일정의 `'24.1월~3월`을 읽어 2024-01-01~2024-03-31이 됩니다. 세부일정이 비어 있었다면 `1/4분기`를 보고 같은 기간을 계산합니다. `TASK_CONTENT`에는 과제명과 세부일정이 줄바꿈으로 이어 붙고, `TASK_NAME`은 과제명이 `•` 글머리로 나뉘어 있을 때만 채워집니다. `TB_PLAN_DATA.csv`에는 총 연구비 `4,070`, 당해연도 연구비 `1,650`, 연구기간 `2022~2024`가 채워집니다.
+
+3단계에서 BICS_DEV에는 `TB_PLAN_BUDGET` 3행(`BUD_2022_…`, `BUD_2023_…`, `BUD_2024_…`)과 `TB_PLAN_SCHEDULE` 1행이 PLAN_ID `2024015`로 들어갑니다. 매칭에 실패했다면 PLAN_ID가 `TEMP_2024_0001`처럼 되고 DB에는 아무것도 들어가지 않습니다.
+
+## 8. 설치와 설정
+
+Python 3.11 이상이 필요합니다. PowerShell에서 저장소 폴더로 이동한 뒤 실행합니다.
+
+```powershell
+python -m venv .venv            # 가상환경(선택)
+.\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 ```
 
-### 3. 환경 설정
-`config.py` 파일에서 Oracle 접속 정보 설정:
-```python
-ORACLE_CONFIG = {
-    "host": "192.168.73.208",
-    "port": 1521,
-    "sid": "bics",
-    "user": "bics",
-    "password": "your_password"
-}
+DB 접속 정보는 `.env` 파일에 적습니다.
 
-ORACLE_CONFIG_DEV = {
-    "host": "192.168.73.208",
-    "port": 1521,
-    "sid": "bics",
-    "user": "bics_dev",
-    "password": "your_password"
-}
+```powershell
+Copy-Item .env.example .env     # bash: cp .env.example .env
+notepad .env
 ```
 
-## 사용 방법
+`ORACLE_READ_PASSWORD`(BICS)와 `ORACLE_WRITE_PASSWORD`(BICS_DEV)에 실제 비밀번호를 넣습니다. `ORACLE_HOST`, `ORACLE_PORT`, `ORACLE_SID`, `ORACLE_READ_USER`, `ORACLE_WRITE_USER`는 비워 두면 `config.py`의 기본값을 씁니다. `.env`는 `.gitignore`에 들어 있어 git에 올라가지 않습니다.
 
-### 방법 1: 커맨드라인 (권장)
+비밀번호 두 개 중 하나라도 비어 있으면 DB 단계 없이 CSV까지만 만들고 안내 메시지를 출력합니다.
 
-```bash
-# 1. input 폴더에 PDF 파일 넣기
-cp 2024년도_생명공학육성시행계획.pdf input/
+## 9. 실행 방법
 
-# 2. 전체 파이프라인 실행
+PDF를 `input` 폴더에 넣고 실행합니다.
+
+```powershell
+Copy-Item "D:\자료\2024년도_생명공학육성시행계획.pdf" input\
 python main.py
-
-# 3. DB 적재 없이 CSV만 생성
-python main.py --skip-db
 ```
 
-### 방법 2: Streamlit 웹 UI
+| 옵션 | 뜻 |
+|---|---|
+| (파일 경로) | `python main.py "D:\자료\2024년도_생명공학육성시행계획.pdf"`처럼 특정 파일만 처리. 여러 개 가능. 없는 파일은 경고 후 건너뜀 |
+| `--skip-db` | DB에 접속하지 않고 CSV까지만 만듦 |
+| `--workers N` | PDF 페이지를 N개 프로세스로 나눠 읽음(기본 1). 20쪽 미만이면 무시 |
+| `--replace` | 이미 적재된 사업의 하위 데이터를 지우고 다시 넣음 |
 
-```bash
+실행하면 맨 먼저 `output/*.json`과 `normalized_output_government/*.csv`의 이전 결과를 지웁니다. 남겨 둘 파일이 있으면 미리 다른 곳에 복사하십시오.
+
+처음에는 `python main.py --skip-db`로 CSV를 만들어 예산·일정·성과가 제대로 뽑혔는지 확인한 뒤 적재하는 순서를 권합니다. 다만 `--skip-db`에서는 DB에 접속하지 않으므로 매칭도 하지 않아 모든 PLAN_ID가 `TEMP_`로 나옵니다. 매칭 결과는 DB 접속을 켜고 실행해야 볼 수 있습니다.
+
+종료 코드는 정상이면 0, PDF가 없거나 모두 실패했을 때, 정규화 실패, DB 적재 실패 때는 1입니다.
+
+화면으로 쓰려면 다음을 실행하고 브라우저에서 `http://localhost:8501`을 엽니다.
+
+```powershell
 streamlit run streamlit_app.py
 ```
 
-브라우저에서 `http://localhost:8501` 접속:
-1. PDF 파일 업로드
-2. "전체 파이프라인 실행" 클릭
-3. 결과 CSV 다운로드 또는 DB 적재 확인
+PDF를 올리고 "전체 파이프라인 실행"을 누르면 세 단계가 실행되고, "CSV 데이터" 탭에서 결과를 보고 내려받을 수 있습니다. 사이드바의 "Oracle DB 적재" 체크를 끄면 CSV까지만 만들고, "이미 적재된 사업 데이터 교체"를 켜면 `--replace`와 같습니다. "BICS_DEV 하위테이블 초기화" 버튼은 바로 위의 확인 체크박스를 켠 뒤에만 눌리며, 하위 테이블 4개의 데이터를 모두 지웁니다. 화면 실행에는 `--workers` 설정이 없어 항상 순차로 읽습니다.
 
-## 프로젝트 구조
+## 10. 결과 확인
 
-```
-KRIBB_file_PDFtoDB/
-├── config.py                       # 환경 설정 (DB 접속 정보)
-├── extract_pdf_to_json.py          # PDF → JSON 추출
-├── normalize_government_standard.py # JSON → CSV 정규화
-├── load_oracle_direct.py           # CSV → Oracle DB 적재
-├── oracle_db_manager.py            # Oracle DB 연결 관리
-├── main.py                         # CLI 메인 프로그램
-├── streamlit_app.py                # Streamlit 웹 UI
-├── requirements.txt                # 패키지 목록
-│
-├── input/                          # PDF 입력 폴더
-├── output/                         # JSON 출력 폴더
-└── normalized_output_government/   # CSV 정규화 결과
-    ├── TB_PLAN_DATA.csv
-    ├── TB_PLAN_BUDGET.csv
-    ├── TB_PLAN_SCHEDULE.csv
-    ├── TB_PLAN_PERFORMANCE.csv
-    ├── TB_PLAN_ACHIEVEMENTS.csv
-    └── matching_reports/           # 매칭 리포트
-        ├── matching_report.csv
-        └── unmatched_records.csv
+실행이 끝나면 로그 끝에 요약이 나옵니다.
+
+```text
+PDF 처리: 1/1 성공
+총 레코드: 1,234건
+DB 적재: 적재 980건 / 건너뜀 254건 / 실패 0건
+소요 시간: 42.3초
 ```
 
-## PLAN_ID 매칭 로직
+`normalized_output_government/matching_reports/`의 리포트 두 개를 확인합니다. `matching_report.csv`는 PLAN_ID를 찾은 사업, `unmatched_records.csv`는 `TEMP_` 사업 목록입니다. 리포트는 DB 단계를 실행할 때만 새로 쓰이므로 `--skip-db`로 실행한 뒤 남아 있는 리포트는 이전 실행의 것입니다.
 
-### 매칭 전략 (순차 적용)
+적재 후 BICS_DEV에서 다음과 같이 확인할 수 있습니다. PLAN_ID는 `CHAR(30)`이라 뒤에 공백이 있으므로 `RTRIM`으로 비교합니다.
 
-1. **완전 일치** (score: 100)
-   - YEAR + BIZ_NM + DETAIL_BIZ_NM 모두 완전 일치
-
-2. **정규화 일치** (score: 99)
-   - 특수문자/공백 제거 후 일치
-
-3. **교차 일치** (score: 98)
-   - BIZ_NM ↔ DETAIL_BIZ_NM 서로 바뀐 경우
-
-4. **유사도 매칭** (score: 80~97)
-   - fuzzywuzzy 기반 유사도 80% 이상
-
-5. **매칭 실패**
-   - 임시 ID 부여: `TEMP_YEAR_XXXX`
-   - `unmatched_records.csv`에 기록
-
-### 매칭 결과 확인
-
-```bash
-# 매칭 성공 리포트
-cat normalized_output_government/matching_reports/matching_report.csv
-
-# 매칭 실패 리포트 (수동 검토 필요)
-cat normalized_output_government/matching_reports/unmatched_records.csv
-```
-
-## 데이터베이스 스키마
-
-### TB_PLAN_DATA (메인 테이블)
 ```sql
-PLAN_ID             CHAR(30) PRIMARY KEY
-YEAR                NUMBER(4)
-NUM                 NUMBER
-NATION_ORGAN_NM     VARCHAR2(768)   -- 부처명
-BIZ_NM              VARCHAR2(768)   -- 세부사업명
-DETAIL_BIZ_NM       VARCHAR2(768)   -- 내역사업명
-...
+-- 테이블별 건수
+SELECT 'BUDGET' AS TBL, COUNT(*) AS CNT FROM TB_PLAN_BUDGET
+UNION ALL SELECT 'SCHEDULE', COUNT(*) FROM TB_PLAN_SCHEDULE
+UNION ALL SELECT 'PERFORMANCE', COUNT(*) FROM TB_PLAN_PERFORMANCE
+UNION ALL SELECT 'ACHIEVEMENTS', COUNT(*) FROM TB_PLAN_ACHIEVEMENTS;
+
+-- 특정 사업의 예산
+SELECT BUDGET_YEAR, CATEGORY, GOV_AMOUNT, PRIVATE_AMOUNT, TOTAL_AMOUNT
+FROM TB_PLAN_BUDGET
+WHERE RTRIM(PLAN_ID) = '2024015'
+ORDER BY BUDGET_YEAR;
+
+-- 연도별 일정 건수
+SELECT SCHEDULE_YEAR, COUNT(*) FROM TB_PLAN_SCHEDULE GROUP BY SCHEDULE_YEAR ORDER BY 1;
 ```
 
-### TB_PLAN_BUDGET (예산 하위 테이블)
-```sql
-BUDGET_ID           CHAR(30) PRIMARY KEY
-PLAN_ID             CHAR(30) FK → TB_PLAN_DATA
-BUDGET_YEAR         NUMBER(4)
-CATEGORY            VARCHAR2(50)    -- 실적/계획
-TOTAL_AMOUNT        NUMBER
-GOV_AMOUNT          NUMBER          -- 정부
-PRIVATE_AMOUNT      NUMBER          -- 민간
-LOCAL_AMOUNT        NUMBER          -- 지방
-ETC_AMOUNT          NUMBER          -- 기타
+## 11. 성능
+
+시간이 드는 곳은 PDF 읽기(대부분), 사업명 매칭, 나머지(거의 0) 순입니다.
+
+아래 값은 리팩터링 때 합성 PDF로 잰 것입니다. 실제 정부 PDF는 페이지마다 표와 글자가 더 많아 절대 시간은 달라집니다.
+
+| 측정 | 결과 |
+|---|---|
+| 표가 많은 400쪽 PDF → JSON | 순차 6.7초, `--workers 4`에서 4.6초 |
+| 페이지가 가벼운 300쪽 PDF → JSON | 2.6초. 병렬로 해도 빨라지지 않음(프로세스를 띄우는 비용 때문) |
+| 매칭: DB 사업 3,000건 기준으로 1,000건 | 약 2초 |
+
+매칭에서 ①·②는 미리 만들어 둔 색인에서 바로 찾으므로 거의 시간이 들지 않고, ④의 유사도 계산만 같은 연도의 사업 전체와 비교합니다. 수백 쪽 이상이고 느리다고 느껴지면 `--workers 4`부터 시도해 보십시오.
+
+## 12. 프로젝트 구조
+
+```text
+main.py                            세 단계를 순서대로 실행하는 명령줄 프로그램
+streamlit_app.py                   브라우저 화면(업로드, 실행, CSV 확인, DB 통계)
+config.py                          폴더 경로와 DB 접속 설정(.env를 읽음)
+.env.example                       .env 견본
+extract_pdf_to_json.py             1단계: PDF → JSON
+normalize_government_standard.py   2단계: JSON → CSV, PLAN_ID 매칭
+load_oracle_direct.py              3단계: CSV → BICS_DEV 하위 테이블
+oracle_db_manager.py               Oracle 접속·종료를 감싼 도구
+load_all_csv_to_db.py              테이블을 DROP하고 다시 만드는 구버전 보조 스크립트. 평소에는 사용하지 않음
+requirements.txt                   필요한 파이썬 패키지 목록
+tests/                             자동 테스트(DB 불필요)
+input/                             PDF를 넣는 곳
+output/                            1단계 결과 JSON
+normalized_output_government/      2단계 결과 CSV
+  matching_reports/                매칭 리포트(3단계에서 작성)
 ```
 
-### TB_PLAN_SCHEDULE, TB_PLAN_PERFORMANCE, TB_PLAN_ACHIEVEMENTS
-- 모두 `PLAN_ID`로 TB_PLAN_DATA와 FK 연결
+## 13. 알려진 한계와 주의사항
 
-## 문제 해결
+- 페이지 종류와 표 종류를 키워드 규칙으로 정합니다. 문서 양식이 바뀌면 데이터가 빠질 수 있습니다. 한 페이지에는 종류가 하나만 붙으므로, 예를 들어 추진계획 페이지에 `특허`라는 글자가 있으면 `performance`로 분류되어 그 페이지의 일정 표를 읽지 않습니다.
+- 사업비 표는 페이지 종류에 따라 인식 조건이 다릅니다(4절 표). `plan` 페이지에서는 표 첫 행에 `예산`이나 `사업비`가 있어야 하고, `overview` 페이지의 표는 사업비로 읽지 않습니다. 또 1단계에서 표 안에 `예산`이나 `백만원`이 있는데 첫 행에 `연도`가 없으면 임의의 헤더 행을 끼워 넣어, 2단계가 연도를 읽지 못하고 그 표를 건너뛸 수 있습니다.
+- 새 내역사업은 그 페이지에 세부사업명이 있어야 등록됩니다. 내역사업명만 있는 페이지는 새 사업으로 인식되지 않고 직전 사업의 데이터로 처리될 수 있습니다.
+- 대표성과는 본문에 `① 대표성과`(① 뒤 공백 포함)가 정확히 있어야 읽습니다. 첫 항목에는 앞의 `○` 기호가 남을 수 있습니다.
+- CID 글꼴(글자 대신 `(cid:123)` 같은 코드가 나오는 PDF)은 코드를 지우는 것까지만 하므로 글자가 빠질 수 있습니다. 로그에 `CID 정리 후 텍스트 손실 심함`이 보이면 그 페이지를 직접 확인하십시오.
+- 매칭은 이름만으로 하므로 잘못 짝지어질 수 있습니다(5절).
+- `TB_PLAN_DATA.csv`의 `BIZ_NM`/`DETAIL_BIZ_NM`은 개요 페이지를 거친 사업의 경우 `BIZ_NM`=내역사업명, `DETAIL_BIZ_NM`=세부사업명으로 기록됩니다. 반면 매칭은 `BIZ_NM`=세부사업명, `DETAIL_BIZ_NM`=내역사업명 기준입니다. DB 컬럼의 실제 의미를 확인해 정리해야 합니다. 이 CSV는 DB에 적재되지 않으므로 적재 결과에는 영향이 없고, 매칭 리포트의 사업명 칸이 이 CSV를 따릅니다.
+- 본문에서 뽑는 정성 실적은 `PERFORMANCE_YEAR`가 문서 연도로 들어갑니다. 표에서 읽는 정량 성과와 대표성과는 전년도입니다.
+- 매칭되지 않은 신규 사업은 적재되지 않습니다. 사업을 BICS에 먼저 등록해야 합니다.
+- DB 적재 코드는 가짜 DB로만 자동 테스트되었습니다. 실제 DB에서는 처음에 PDF 한 개 정도로 결과를 확인한 뒤 늘려 가십시오.
 
-### Oracle 연결 오류
+## 14. 문제 해결
+
+| 증상 | 원인 | 조치 |
+|---|---|---|
+| DB 단계 없이 CSV만 생김 | `.env`의 비밀번호가 비었거나 `oracledb` 미설치 | 8절대로 `.env`를 채우고 `pip install -r requirements.txt` |
+| `ORA-12541` | DB 서버에 닿지 않음(서버 중지, 사내망 미접속 등) | 사내망 연결과 `ORACLE_HOST`/`ORACLE_PORT` 확인 |
+| `ORA-01017` | 계정 또는 비밀번호가 틀림 | `.env`의 계정명과 비밀번호 확인 |
+| `ORA-02291` (FK 위반) | 그 PLAN_ID가 BICS_DEV의 `TB_PLAN_DATA`에 없음 | 로그의 `TB_PLAN_DATA 복사` 줄에서 복사 실패 여부 확인 |
+| 적재 0건, `이미 적재된 PLAN_ID … 건너뜀` | 이전에 같은 사업을 이미 넣음 | 다시 넣으려면 `--replace` |
+| 모든 PLAN_ID가 `TEMP_` | `--skip-db`로 실행했거나 2단계의 DB 접속 실패(`DB 연결 실패 - PLAN_ID 매칭 없이 진행` 경고) | DB 설정을 확인하고 `--skip-db` 없이 다시 실행 |
+| 매칭률이 낮음 | 사업명 표기 차이, 또는 파일명 연도가 틀려 다른 연도와 비교함 | `unmatched_records.csv` 확인, 파일명의 20XX 확인 |
+| 예산이나 일정이 0건 | 페이지 종류나 표 첫 행이 규칙과 다름 | `output/*.json`에서 해당 페이지의 `category`와 `tables[].data` 첫 행 확인(13절) |
+
+## 15. 테스트
+
+```powershell
+pip install pytest
+python -m pytest tests/ -q
 ```
-ORA-12541: TNS:no listener
-```
-**해결**: `config.py`의 DB 정보 확인 및 Oracle 서버 상태 점검
 
-### 중복 키 에러
-```
-ORA-00001: unique constraint violated
-```
-**해결**: Streamlit 사이드바에서 "DB 데이터 초기화" 버튼 클릭
+DB 없이 돌아갑니다. 매칭 단계별 동작, 일정 날짜 계산, 페이지 오류가 나도 문서 전체가 멈추지 않는지, CSV 컬럼, 그리고 가짜 DB로 적재 규칙(`TEMP_` 제외, 기존 사업 건너뛰기, `--replace`, ID 번호 이어 매기기, 실패 건수 집계)을 검증합니다.
 
-### 매칭률이 낮은 경우
-```bash
-# 매칭 실패 레코드 확인
-cat normalized_output_government/matching_reports/unmatched_records.csv
-```
-**해결**: DB의 기존 데이터와 PDF의 사업명 표기 차이 확인
+## 16. 용어 정리
 
-### PDF 파싱 오류
-```bash
-# JSON 구조 확인
-python -m json.tool output/2024년도_생명공학육성시행계획.json
-```
-**해결**: PDF 구조가 변경된 경우 `extract_pdf_to_json.py` 수정
-
-## Streamlit Cloud 배포
-
-1. GitHub에 코드 푸시
-2. [share.streamlit.io](https://share.streamlit.io) 접속
-3. 저장소 연결 및 `streamlit_app.py` 선택
-4. **주의**: DB 접속은 네트워크 환경에 따라 제한될 수 있음
+| 용어 | 뜻 |
+|---|---|
+| 세부사업 | 부처 예산 단위의 상위 사업. 매칭할 때 DB의 `BIZ_NM`과 비교 |
+| 내역사업 | 세부사업 아래의 하위 사업. 이 프로그램의 데이터 단위. 매칭할 때 DB의 `DETAIL_BIZ_NM`과 비교 |
+| PLAN_ID | DB에서 사업 하나를 가리키는 고유 번호 |
+| 매칭 | PDF의 사업 이름으로 DB의 PLAN_ID를 찾는 일 |
+| 정규화 | PDF에서 꺼낸 글과 표를 DB 테이블 모양으로 정리하는 일(2단계) |
+| 하위 테이블 | 사업 하나에 여러 행이 딸린 테이블 4개(예산, 일정, 성과, 대표성과) |
+| FK | 하위 테이블의 PLAN_ID는 `TB_PLAN_DATA`에 있는 값이어야 한다는 DB 규칙 |
+| BICS / BICS_DEV | 기존 사업 목록을 조회만 하는 계정 / 데이터를 넣는 계정 |
+| `TEMP_` ID | 매칭에 실패한 사업에 붙이는 임시 번호. DB에 넣지 않음 |
 
 ## 개발자
 
-- **개발**: MINANI
-- **버전**: 2.0
-- **최종 업데이트**: 2025-11-25
+- 개발: MINANI
+- 버전: 2.0
+- 최종 업데이트: 2026-12-21
 
 ## 라이선스
 

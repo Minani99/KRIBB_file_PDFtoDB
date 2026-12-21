@@ -1,24 +1,47 @@
 ﻿import json
 import csv
 import re
+import calendar
 from pathlib import Path
-from typing import Dict, List, Any
+from typing import Callable, Dict, Iterable, List, Any, Optional, Tuple
 from datetime import datetime
 import logging
 from fuzzywuzzy import fuzz
 
-# 로깅 설정
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
 logger = logging.getLogger(__name__)
+
+# dict 조회에서 "키 없음"과 "값이 None"을 구분하기 위한 표식
+_MISSING = object()
 
 
 class GovernmentStandardNormalizer:
     """정부 표준 형식으로 정규화"""
 
-    SPECIAL_CHAR_PATTERN = re.compile(r'[(){}\[\]<>「」『』"\'`]|\s{2,}')
+    # TB_PLAN_DATA CSV 컬럼 (_process_sub_project의 레코드 키 순서와 동일, '_' 내부 키 제외)
+    # 레코드가 0건일 때도 같은 헤더로 CSV를 쓰기 위해 사용
+    PLAN_DATA_COLUMNS = [
+        'PLAN_ID', 'YEAR', 'NUM', 'NATION_ORGAN_NM', 'BIZ_NM', 'DETAIL_BIZ_NM',
+        'BIZ_TYPE', 'AREA', 'REP_FLD', 'BIOLOGY_WEI', 'RED_WEI', 'GREEN_WEI',
+        'WHITE_WEI', 'FUSION_WEI', 'LEAD_ORGAN_NM', 'MNG_ORGAN_NM', 'BIZ_SDT',
+        'BIZ_EDT', 'RESPERIOD', 'CUR_RESPERIOD', 'TOTAL_RESPRC', 'TOTAL_RESPRC_GOV',
+        'TOTAL_RESPRC_CIV', 'CUR_RESPRC', 'CUR_RESPRC_GOV', 'CUR_RESPRC_CIV',
+        'LAST_GOAL', 'BIZ_CONTENTS', 'BIZ_CONTENTS_KEYWORD', 'REGUL_WEI', 'WEI',
+        'PERFORM_PRC', 'PLAN_PRC',
+    ]
+
+    # 하위 테이블 CSV 컬럼
+    BUDGET_COLUMNS = ['PLAN_ID', 'BUDGET_YEAR', 'CATEGORY', 'TOTAL_AMOUNT',
+                      'GOV_AMOUNT', 'PRIVATE_AMOUNT', 'LOCAL_AMOUNT', 'ETC_AMOUNT',
+                      'PERFORM_PRC', 'PLAN_PRC']
+    SCHEDULE_COLUMNS = ['PLAN_ID', 'SCHEDULE_YEAR', 'QUARTER', 'TASK_NAME',
+                        'TASK_CONTENT', 'START_DATE', 'END_DATE']
+    PERFORMANCE_COLUMNS = ['PLAN_ID', 'PERFORMANCE_YEAR', 'PERFORMANCE_TYPE', 'CATEGORY',
+                           'INDICATOR_NAME', 'TARGET_VALUE', 'ACTUAL_VALUE', 'UNIT',
+                           'ORIGINAL_TEXT', 'VALUE']
+    ACHIEVEMENT_COLUMNS = ['PLAN_ID', 'ACHIEVEMENT_YEAR', 'ACHIEVEMENT_ORDER', 'ACHIEVEMENT_TYPE',
+                           'TITLE', 'DESCRIPTION', 'PAGE_NUMBER']
+    RAW_DATA_COLUMNS = ['id', 'data_type', 'data_year', 'raw_content',
+                        'page_number', 'table_index', 'created_at']
 
     @staticmethod
     def _clean_text(value: str, max_length: int = None):
@@ -93,30 +116,23 @@ class GovernmentStandardNormalizer:
         norm_biz = self._normalize_for_matching(biz_name)
         norm_detail = self._normalize_for_matching(detail_biz_name)
 
-        # 1단계: 완전 일치 (원본 텍스트)
-        for (db_year, db_biz, db_detail), plan_id in self.existing_plan_data.items():
-            if db_year != year:
-                continue
-            if db_biz.strip() == biz_name and db_detail.strip() == detail_biz_name:
-                return (plan_id, 100, "완전일치")
+        index = self._get_match_index()
 
-        # 2단계: 정규화 후 완전 일치
-        for (db_year, db_biz, db_detail), plan_id in self.existing_plan_data.items():
-            if db_year != year:
-                continue
-            db_norm_biz = self._normalize_for_matching(db_biz)
-            db_norm_detail = self._normalize_for_matching(db_detail)
-            
-            if norm_biz == db_norm_biz and norm_detail == db_norm_detail:
-                return (plan_id, 99, "정규화일치")
+        # 1단계: 완전 일치 (원본 텍스트) - dict 조회
+        plan_id = index['exact'].get((year, biz_name, detail_biz_name), _MISSING)
+        if plan_id is not _MISSING:
+            return (plan_id, 100, "완전일치")
+
+        # 2단계: 정규화 후 완전 일치 - 정규화 키 조회
+        plan_id = index['normalized'].get((year, norm_biz, norm_detail), _MISSING)
+        if plan_id is not _MISSING:
+            return (plan_id, 99, "정규화일치")
+
+        # 같은 연도 후보만 (DB 삽입 순서 유지, 정규화 값은 미리 계산됨)
+        candidates = index['by_year'].get(year, ())
 
         # 3단계: 교차 매칭 (BIZ ↔ DETAIL 서로 바뀐 경우)
-        for (db_year, db_biz, db_detail), plan_id in self.existing_plan_data.items():
-            if db_year != year:
-                continue
-            db_norm_biz = self._normalize_for_matching(db_biz)
-            db_norm_detail = self._normalize_for_matching(db_detail)
-            
+        for db_biz, db_detail, db_norm_biz, db_norm_detail, plan_id in candidates:
             # BIZ와 DETAIL이 서로 바뀐 경우
             if norm_biz == db_norm_detail and norm_detail == db_norm_biz:
                 return (plan_id, 98, "교차일치")
@@ -132,17 +148,12 @@ class GovernmentStandardNormalizer:
         best_plan_id = None
         best_reason = None
 
-        for (db_year, db_biz, db_detail), plan_id in self.existing_plan_data.items():
-            if db_year != year:
-                continue
-
+        for db_biz, db_detail, db_norm_biz, db_norm_detail, plan_id in candidates:
             # 유사도 계산
             biz_sim = fuzz.token_sort_ratio(biz_name, db_biz) if biz_name and db_biz else 0
             detail_sim = fuzz.token_sort_ratio(detail_biz_name, db_detail) if detail_biz_name and db_detail else 0
-            
+
             # 정규화 버전으로도 비교
-            db_norm_biz = self._normalize_for_matching(db_biz)
-            db_norm_detail = self._normalize_for_matching(db_detail)
             norm_biz_sim = fuzz.ratio(norm_biz, db_norm_biz) if norm_biz and db_norm_biz else 0
             norm_detail_sim = fuzz.ratio(norm_detail, db_norm_detail) if norm_detail and db_norm_detail else 0
             
@@ -170,6 +181,62 @@ class GovernmentStandardNormalizer:
 
         return (None, 0, None)
 
+    # ------------------------------------------------------------------
+    # 매칭 인덱스
+    # ------------------------------------------------------------------
+    @property
+    def existing_plan_data(self) -> Dict[Tuple[Any, str, str], Optional[str]]:
+        """기존 PLAN_DATA 캐시 {(YEAR, BIZ_NM, DETAIL_BIZ_NM): PLAN_ID}"""
+        return self._existing_plan_data
+
+    @existing_plan_data.setter
+    def existing_plan_data(self, value: Dict[Tuple[Any, str, str], Optional[str]]) -> None:
+        # 통째로 교체되면 인덱스를 다시 만들도록 무효화
+        self._existing_plan_data = value
+        self._match_index = None
+
+    def _build_match_index(self) -> None:
+        """
+        existing_plan_data로부터 매칭용 인덱스를 한 번에 생성
+
+        - exact:      (year, strip(BIZ), strip(DETAIL)) → PLAN_ID  (먼저 들어온 것이 승)
+        - normalized: (year, 정규화BIZ, 정규화DETAIL) → PLAN_ID    (먼저 들어온 것이 승)
+        - by_year:    year → [(BIZ, DETAIL, 정규화BIZ, 정규화DETAIL, PLAN_ID), ...] (삽입 순서 유지)
+
+        existing_plan_data를 제자리에서 수정(같은 키의 값 변경 등)한 경우에는
+        이 메서드를 직접 다시 호출해야 합니다. (통째로 대입하거나 건수가 바뀌면 자동 재생성)
+        """
+        exact: Dict[Tuple, Any] = {}
+        normalized: Dict[Tuple, Any] = {}
+        by_year: Dict[Any, List[Tuple[str, str, str, str, Any]]] = {}
+
+        for (db_year, db_biz, db_detail), plan_id in self._existing_plan_data.items():
+            db_norm_biz = self._normalize_for_matching(db_biz)
+            db_norm_detail = self._normalize_for_matching(db_detail)
+            exact.setdefault((db_year, db_biz.strip(), db_detail.strip()), plan_id)
+            normalized.setdefault((db_year, db_norm_biz, db_norm_detail), plan_id)
+            by_year.setdefault(db_year, []).append(
+                (db_biz, db_detail, db_norm_biz, db_norm_detail, plan_id)
+            )
+
+        self._match_index = {
+            'exact': exact,
+            'normalized': normalized,
+            'by_year': by_year,
+            'source': self._existing_plan_data,
+            'size': len(self._existing_plan_data),
+        }
+
+    def _get_match_index(self) -> Dict[str, Any]:
+        """매칭 인덱스 반환 (없거나 원본 dict가 바뀌었으면 재생성)"""
+        index = self._match_index
+        if (index is None
+                or index['source'] is not self._existing_plan_data
+                or index['size'] != len(self._existing_plan_data)):
+            self._build_match_index()
+            index = self._match_index
+        return index
+
 
     def __init__(self, json_path: str, output_dir: str, db_manager=None):
         self.json_path = Path(json_path)
@@ -181,7 +248,6 @@ class GovernmentStandardNormalizer:
         document_year = 0000  # 기본값
         filename = self.json_path.stem  # 확장자 제외한 파일명
 
-        import re
         year_match = re.search(r'(20\d{2})', filename)
         if year_match:
             document_year = int(year_match.group(1))
@@ -232,8 +298,11 @@ class GovernmentStandardNormalizer:
             'total_tables': 0,
             'processed_tables': 0,
             'normalized_records': 0,
-            'errors': []
+            'errors': []  # [(page_number, 오류 메시지), ...]
         }
+
+        # 이미 경고한 중복 PLAN_ID (여러 JSON을 처리할 때 같은 경고 반복 방지)
+        self._warned_duplicate_plan_ids = set()
 
         # 기존 PLAN_DATA 캐시 (YEAR, BIZ_NM, DETAIL_BIZ_NM) -> PLAN_ID
         self.existing_plan_data = {}
@@ -275,6 +344,8 @@ class GovernmentStandardNormalizer:
                     logger.info(f"   DB 키: ({year}, '{biz_nm_clean[:30]}...', '{detail_biz_nm_clean[:30]}...') -> {plan_id}")
 
             cursor.close()
+            # 로드 직후 매칭 인덱스를 한 번만 생성
+            self._build_match_index()
             logger.info(f"✅ 기존 PLAN_DATA 로드 완료: {len(self.existing_plan_data)}건")
         except Exception as e:
             logger.error(f"❌ 기존 PLAN_DATA 로드 실패: {e}", exc_info=True)
@@ -344,7 +415,11 @@ class GovernmentStandardNormalizer:
         - CUR_RESPRC, CUR_RESPRC_GOV, CUR_RESPRC_CIV (당해연도 연구비)
         - PERFORM_PRC, PLAN_PRC (실적/계획 비용)
         """
-        logger.info("� TB_PLAN_DATA 집계 필드 계산 중...")
+        logger.info("TB_PLAN_DATA 집계 필드 계산 중...")
+
+        # PLAN_ID별로 한 번만 그룹핑 (원래 순서 유지)
+        budgets_by_plan = self._group_by_plan_id(self.data['budgets'])
+        schedules_by_plan = self._group_by_plan_id(self.data['schedules'])
 
         for plan_data in self.data['plan_data']:
             plan_id = plan_data['PLAN_ID']
@@ -353,7 +428,7 @@ class GovernmentStandardNormalizer:
             # ============================================================
             # 1. 예산 데이터로부터 집계 (TB_PLAN_BUDGET)
             # ============================================================
-            plan_budgets = [b for b in self.data['budgets'] if b['PLAN_ID'] == plan_id]
+            plan_budgets = budgets_by_plan.get(plan_id, [])
 
             if plan_budgets:
                 # 총 연구비 집계 (모든 연도 합산)
@@ -403,7 +478,7 @@ class GovernmentStandardNormalizer:
             # ============================================================
             # 2. 일정 데이터로부터 사업 시작일/종료일 (TB_PLAN_SCHEDULE)
             # ============================================================
-            plan_schedules = [s for s in self.data['schedules'] if s['PLAN_ID'] == plan_id]
+            plan_schedules = schedules_by_plan.get(plan_id, [])
 
             if plan_schedules:
                 # START_DATE가 있는 레코드에서 최소값
@@ -418,37 +493,13 @@ class GovernmentStandardNormalizer:
 
         logger.info(" TB_PLAN_DATA 집계 완료")
 
-    def _extract_plan_details(self, full_text: str, page_number: int) -> List[Dict]:
-        """주요 추진계획 내용 추출"""
-        plans = []
-
-        # "① 주요 추진계획 내용" 섹션 찾기
-        match = re.search(r'①\s*주요\s*추진계획\s*내용(.*?)(?:②|③|\(2\)|\(3\)|$)', full_text, re.DOTALL)
-
-        # 패턴1이 없으면 "(3) 년도 추진계획" 섹션에서 ① 이후 내용 찾기 (연도 무관)
-        if not match:
-            match = re.search(r'\(3\)\s*\d{4}년도\s*추진계획\s*①\s*(.*?)(?:②|③|$)', full_text, re.DOTALL)
-
-        if not match:
-            return []
-
-        plan_text = match.group(1).strip()
-
-        # "○" 또는 "-" 기호로 개별 계획 분리
-        individual_plans = re.split(r'\n[○\-]\s+', plan_text)
-
-        for idx, plan in enumerate(individual_plans):
-            plan = plan.strip()
-            if plan and len(plan) > 5:
-                plans.append({
-                    'sub_project_id': self.current_context['sub_project_id'],
-                    'plan_year': self.current_context['plan_year'],
-                    'plan_order': idx + 1,
-                    'description': plan,
-                    'page_number': page_number
-                })
-
-        return plans
+    @staticmethod
+    def _group_by_plan_id(records: List[Dict]) -> Dict[Any, List[Dict]]:
+        """레코드를 PLAN_ID별로 묶음 (각 그룹 안의 순서는 원래 순서 유지)"""
+        grouped: Dict[Any, List[Dict]] = {}
+        for record in records:
+            grouped.setdefault(record['PLAN_ID'], []).append(record)
+        return grouped
 
     def _extract_qualitative_achievements(self, full_text: str, page_num: int) -> List[Dict]:
         """정성적 성과 추출 (텍스트 기반)"""
@@ -522,6 +573,11 @@ class GovernmentStandardNormalizer:
             month_end = quarter * 3
             return f"{year}-{month_end:02d}-{[31,30,30,31][quarter-1]:02d}"
 
+        def is_valid(start_month: int, end_month: int) -> bool:
+            """월이 1~12 범위인지
+            (예: 'IF 12.5~15' 같은 수치를 2012년 5~15월로 오인해 calendar 오류가 나는 것 방지)"""
+            return 1 <= start_month <= 12 and 1 <= end_month <= 12
+
         #  세부일정 텍스트에서 실제 날짜 추출
         def extract_month_range_from_detail(text):
             """
@@ -529,6 +585,7 @@ class GovernmentStandardNormalizer:
             - '20.1월~12월
             - 1월~3월
             - 21년 1월
+            월이 1~12 범위를 벗어나면 그 패턴은 매칭 실패로 보고 다음 패턴으로 넘어감
             """
             # 패턴 1: "'20.1월~12월", "'21.1월~3월"
             match1 = re.search(r"'(\d{2})\.(\d+)월\s*[~\-]\s*(\d+)월", text)
@@ -537,14 +594,16 @@ class GovernmentStandardNormalizer:
                 start_month = int(match1.group(2))
                 end_month = int(match1.group(3))
                 full_year = 2000 + year_short
-                return (full_year, start_month, end_month)
+                if is_valid(start_month, end_month):
+                    return (full_year, start_month, end_month)
 
             # 패턴 2: "1월~12월", "1월 ~ 3월"
             match2 = re.search(r'(\d+)월\s*[~\-]\s*(\d+)월', text)
             if match2:
                 start_month = int(match2.group(1))
                 end_month = int(match2.group(2))
-                return (year, start_month, end_month)
+                if is_valid(start_month, end_month):
+                    return (year, start_month, end_month)
 
             # 패턴 3: "'20.1~12", "2020.1~12"
             match3 = re.search(r"'?(\d{2,4})\.(\d+)\s*[~\-]\s*(\d+)", text)
@@ -553,7 +612,8 @@ class GovernmentStandardNormalizer:
                 full_year = 2000 + int(year_str) if len(year_str) == 2 else int(year_str)
                 start_month = int(match3.group(2))
                 end_month = int(match3.group(3))
-                return (full_year, start_month, end_month)
+                if is_valid(start_month, end_month):
+                    return (full_year, start_month, end_month)
 
             # 패턴 4: "21년 1월" (단일 월)
             match4 = re.search(r'(\d{2})년\s*(\d+)월', text)
@@ -561,7 +621,8 @@ class GovernmentStandardNormalizer:
                 year_short = int(match4.group(1))
                 month = int(match4.group(2))
                 full_year = 2000 + year_short
-                return (full_year, month, month)
+                if is_valid(month, month):
+                    return (full_year, month, month)
 
             return None
 
@@ -598,7 +659,6 @@ class GovernmentStandardNormalizer:
 
             if month_info:
                 parsed_year, start_month, end_month = month_info
-                import calendar
                 last_day = calendar.monthrange(parsed_year, end_month)[1]
 
                 record = {
@@ -641,6 +701,34 @@ class GovernmentStandardNormalizer:
 
         return normalized
 
+    @staticmethod
+    def _append_indicator_values(normalized: List[Dict], data_row: List, indicators: Iterable[Tuple[str, int, str]],
+                                 performance_type: str, plan_id: str, year: int, original_text: str) -> None:
+        """
+        성과 테이블 데이터 행에서 지표별 값을 읽어 레코드로 추가 (값이 0보다 클 때만)
+
+        Args:
+            indicators: [(CATEGORY, 열 인덱스, 단위), ...]
+        """
+        for category, idx, unit in indicators:
+            if idx < len(data_row):
+                try:
+                    val_str = str(data_row[idx]).replace(',', '').strip()
+                    if val_str and val_str != '-':
+                        val = float(val_str)
+                        if val > 0:
+                            normalized.append({
+                                'PLAN_ID': plan_id,  #  매칭된 PLAN_ID 사용
+                                'PERFORMANCE_YEAR': year,
+                                'PERFORMANCE_TYPE': performance_type,
+                                'CATEGORY': category,
+                                'VALUE': val,
+                                'UNIT': unit,
+                                'ORIGINAL_TEXT': original_text
+                            })
+                except (ValueError, TypeError):
+                    pass
+
     def _normalize_performance_table(self, rows: List[List], raw_data_id: int) -> List[Dict]:
         """성과 테이블 정규화 - PLAN_ID만 사용"""
         normalized = []
@@ -657,121 +745,34 @@ class GovernmentStandardNormalizer:
 
         # 테이블 타입 감지
         header_text = ' '.join(str(c) for c in rows[0]).lower()
+        original_text = str(rows)[:4000]
+
+        def add(indicators, performance_type):
+            self._append_indicator_values(normalized, rows[-1], indicators,
+                                          performance_type, plan_id, year, original_text)
 
         # 1. 특허/논문 복합 테이블
         if '특허성과' in header_text and '논문성과' in header_text:
             if len(rows) >= 4:
-                data_row = rows[-1]
-
                 # 특허 데이터
-                for indicator_type, idx in [('국내출원', 0), ('국내등록', 1), ('국외출원', 2), ('국외등록', 3)]:
-                    if idx < len(data_row):
-                        try:
-                            val_str = str(data_row[idx]).replace(',', '').strip()
-                            if val_str and val_str != '-':
-                                val = float(val_str)
-                                if val > 0:
-                                    normalized.append({
-                                        'PLAN_ID': plan_id,  #  매칭된 PLAN_ID 사용
-                                        'PERFORMANCE_YEAR': year,
-                                        'PERFORMANCE_TYPE': '특허',
-                                        'CATEGORY': indicator_type,
-                                        'VALUE': val,
-                                        'UNIT': '건',
-                                        'ORIGINAL_TEXT': str(rows)[:4000]
-                                    })
-                        except: pass
-
+                add([('국내출원', 0, '건'), ('국내등록', 1, '건'), ('국외출원', 2, '건'), ('국외등록', 3, '건')], '특허')
                 # 논문 데이터
-                for indicator_type, idx in [('IF20이상', 4), ('IF10이상', 5), ('SCIE', 6), ('비SCIE', 7)]:
-                    if idx < len(data_row):
-                        try:
-                            val_str = str(data_row[idx]).replace(',', '').strip()
-                            if val_str and val_str != '-':
-                                val = float(val_str)
-                                if val > 0:
-                                    normalized.append({
-                                        'PLAN_ID': plan_id,  #  매칭된 PLAN_ID 사용
-                                        'PERFORMANCE_YEAR': year,
-                                        'PERFORMANCE_TYPE': '논문',
-                                        'CATEGORY': indicator_type,
-                                        'VALUE': val,
-                                        'UNIT': '편',
-                                        'ORIGINAL_TEXT': str(rows)[:4000]
-                                    })
-                        except: pass
+                add([('IF20이상', 4, '편'), ('IF10이상', 5, '편'), ('SCIE', 6, '편'), ('비SCIE', 7, '편')], '논문')
 
         # 2. 기술이전 테이블
         elif '기술이전' in header_text or '기술료' in header_text:
             if len(rows) >= 3:
-                data_row = rows[-1]
-                indicators = [('기술지도', 0, '건'), ('기술이전', 1, '건'), ('기술료', 3, '백만원')]
-
-                for category, idx, unit in indicators:
-                    if idx < len(data_row):
-                        try:
-                            val_str = str(data_row[idx]).replace(',', '').strip()
-                            if val_str and val_str != '-':
-                                val = float(val_str)
-                                if val > 0:
-                                    normalized.append({
-                                        'PLAN_ID': plan_id,  #  매칭된 PLAN_ID 사용
-                                        'PERFORMANCE_YEAR': year,
-                                        'PERFORMANCE_TYPE': '기술이전',
-                                        'CATEGORY': category,
-                                        'VALUE': val,
-                                        'UNIT': unit,
-                                        'ORIGINAL_TEXT': str(rows)[:4000]
-                                    })
-                        except: pass
+                add([('기술지도', 0, '건'), ('기술이전', 1, '건'), ('기술료', 3, '백만원')], '기술이전')
 
         # 3. 국제협력 테이블
         elif '국제협력' in header_text or '해외연구자' in header_text:
             if len(rows) >= 3:
-                data_row = rows[-1]
-                indicators = [('해외연구자유치', 0, '명'), ('국내연구자파견', 1, '명'), ('국제학술회의개최', 2, '건')]
-
-                for category, idx, unit in indicators:
-                    if idx < len(data_row):
-                        try:
-                            val_str = str(data_row[idx]).replace(',', '').strip()
-                            if val_str and val_str != '-':
-                                val = float(val_str)
-                                if val > 0:
-                                    normalized.append({
-                                        'PLAN_ID': plan_id,  #  매칭된 PLAN_ID 사용
-                                        'PERFORMANCE_YEAR': year,
-                                        'PERFORMANCE_TYPE': '국제협력',
-                                        'CATEGORY': category,
-                                        'VALUE': val,
-                                        'UNIT': unit,
-                                        'ORIGINAL_TEXT': str(rows)[:4000]
-                                    })
-                        except: pass
+                add([('해외연구자유치', 0, '명'), ('국내연구자파견', 1, '명'), ('국제학술회의개최', 2, '건')], '국제협력')
 
         # 4. 인력양성 테이블
         elif '학위배출' in header_text or '박사' in header_text:
             if len(rows) >= 3:
-                data_row = rows[-1]
-                indicators = [('박사배출', 0, '명'), ('석사배출', 1, '명'), ('연구과제참여인력', 4, '명')]
-
-                for category, idx, unit in indicators:
-                    if idx < len(data_row):
-                        try:
-                            val_str = str(data_row[idx]).replace(',', '').strip()
-                            if val_str and val_str != '-':
-                                val = float(val_str)
-                                if val > 0:
-                                    normalized.append({
-                                        'PLAN_ID': plan_id,  #  매칭된 PLAN_ID 사용
-                                        'PERFORMANCE_YEAR': year,
-                                        'PERFORMANCE_TYPE': '인력양성',
-                                        'CATEGORY': category,
-                                        'VALUE': val,
-                                        'UNIT': unit,
-                                        'ORIGINAL_TEXT': str(rows)[:4000]
-                                    })
-                        except: pass
+                add([('박사배출', 0, '명'), ('석사배출', 1, '명'), ('연구과제참여인력', 4, '명')], '인력양성')
 
         return normalized
 
@@ -817,16 +818,16 @@ class GovernmentStandardNormalizer:
         # 2단계: 예산 타입별로 금액 집계 (연도별로 그룹화)
         budget_by_year = {}  # {(year, category): {gov: amount, private: amount, ...}}
 
-        for row_idx, row in enumerate(rows[1:], 1):
+        # 예산 타입 열 위치 (헤더의 "구분" 열, 없으면 보통 3번째 컬럼)
+        budget_type_col_idx = 2
+        for idx, cell in enumerate(first_row):
+            if '구 분' in str(cell) or '구분' in str(cell):
+                budget_type_col_idx = idx
+                break
+
+        for row in rows[1:]:
             if not any(cell for cell in row if cell and str(cell).strip()):
                 continue
-
-            # 예산 타입 추출 (보통 3번째 컬럼)
-            budget_type_col_idx = 2
-            for idx, cell in enumerate(first_row):
-                if '구 분' in str(cell) or '구분' in str(cell):
-                    budget_type_col_idx = idx
-                    break
 
             if budget_type_col_idx >= len(row):
                 continue
@@ -1105,7 +1106,7 @@ class GovernmentStandardNormalizer:
 
                 # 디버그 로그 (처음 3개 사업만)
                 if plan_data['NUM'] <= 3:
-                    logger.debug(f"� PLAN_ID {plan_id} overview 업데이트:")
+                    logger.debug(f"PLAN_ID {plan_id} overview 업데이트:")
                     logger.debug(f"  - BIZ_TYPE: {'' if plan_data['BIZ_TYPE'] else ''}")
                     logger.debug(f"  - LEAD_ORGAN_NM: {'' if plan_data['LEAD_ORGAN_NM'] else ''}")
                     logger.debug(f"  - LAST_GOAL: {'' if plan_data['LAST_GOAL'] else ''} ({len(objective) if objective else 0}자)")
@@ -1157,10 +1158,14 @@ class GovernmentStandardNormalizer:
             logger.debug(f"   DETAIL_BIZ_NM 없음 → BIZ_NM 사용: {biz_name}")
 
         # 이미 등록된 내역사업인지 체크 (BIZ_NM + DETAIL_BIZ_NM 조합으로 정확히 매칭)
+        # _process_overview가 BIZ_NM/DETAIL_BIZ_NM을 덮어쓰고 정리하므로,
+        # JSON에서 읽은 원본 값(_src_biz/_src_detail)으로도 비교해 같은 사업이 중복 생성되지 않게 함
         for plan_data in self.data['plan_data']:
             # BIZ_NM과 DETAIL_BIZ_NM 둘 다 일치해야 재사용
-            if (plan_data.get('BIZ_NM') == biz_name and
-                plan_data.get('DETAIL_BIZ_NM') == detail_biz_name):
+            if ((plan_data.get('BIZ_NM') == biz_name and
+                 plan_data.get('DETAIL_BIZ_NM') == detail_biz_name) or
+                (plan_data.get('_src_biz') == biz_name and
+                 plan_data.get('_src_detail') == detail_biz_name)):
                 self.current_context['sub_project_id'] = plan_data['_internal_id']
                 logger.info(f"[REUSE] 기존 내역사업 재사용: {biz_name} / {detail_biz_name} (PLAN_ID: {plan_data['PLAN_ID']})")
                 return True
@@ -1236,7 +1241,10 @@ class GovernmentStandardNormalizer:
             'REGUL_WEI': None,
             'WEI': None,
             'PERFORM_PRC': None,
-            'PLAN_PRC': None
+            'PLAN_PRC': None,
+            # 내부용 (CSV/DB에 저장하지 않음): JSON에서 읽은 원본 사업명 - 재등장 시 중복 생성 방지
+            '_src_biz': biz_name,
+            '_src_detail': detail_biz_name,
         }
 
         self.data['plan_data'].append(plan_data_record)
@@ -1246,6 +1254,151 @@ class GovernmentStandardNormalizer:
         logger.info(f"[NEW] 내역사업 등록: {detail_biz_name} (ID: {sub_id}, PLAN_ID: {plan_id})")
         return True
 
+
+    def _normalize_page(self, page: Dict) -> None:
+        """페이지 1개 정규화 (내역사업 전환/등록 → 카테고리별 테이블 처리)"""
+        page_num = page.get('page_number', 1)
+        page_category = page.get('category')
+        page_sub_project = page.get('sub_project')
+        page_full_text = page.get('full_text', '')
+        page_tables = page.get('tables', [])
+
+        self.validation_stats['total_tables'] += len(page_tables)
+
+        # sub_project가 페이지에 명시되어 있으면 설정/전환 (null이 아닐 때만)
+        if page_sub_project:
+            # 이미 등록된 내역사업인지 체크 (BIZ_NM = 내역사업명)
+            existing_project = None
+            for plan_data in self.data['plan_data']:
+                # BIZ_NM(내역사업명)으로 매칭
+                if plan_data['BIZ_NM'] == page_sub_project:
+                    existing_project = plan_data
+                    break
+
+            if existing_project:
+                # 기존 프로젝트로 전환
+                if self.current_context.get('sub_project_id') != existing_project['_internal_id']:
+                    self.current_context['sub_project_id'] = existing_project['_internal_id']
+                    logger.info(f"[SWITCH] 내역사업 전환: {page_sub_project} (PLAN_ID: {existing_project['PLAN_ID']})")
+            else:
+                # 새로운 내역사업 처리
+                self._process_sub_project(page_full_text, page_tables)
+        elif '내역사업명' in page_full_text or '세부사업명' in page_full_text:
+            # 페이지에 sub_project 정보가 없지만 텍스트에 있으면 찾기
+            self._process_sub_project(page_full_text, page_tables)
+        # else: 내역사업 정보가 없으면 이전 페이지의 sub_project_id를 유지
+
+        # sub_project_id가 여전히 없으면 경고 후 건너뛰기
+        if not self.current_context.get('sub_project_id'):
+            logger.debug(f" 페이지 {page_num}: sub_project_id 없음, 건너뜀")
+            return
+
+        # 원본 데이터 저장
+        raw_data_id = self._save_raw_data(
+            page_category or 'unknown',
+            {'full_text': page_full_text, 'tables': page_tables},
+            page_num,
+            0
+        )
+
+        # ⭐ 대표성과는 모든 페이지에서 추출 (category와 무관)
+        if self.current_context.get('sub_project_id'):
+            # 대표성과 추출
+            if '① 대표성과' in page_full_text:
+                achievements = self._extract_key_achievements(page_full_text, page_num)
+                self.data['achievements'].extend(achievements)
+
+        # 카테고리별 처리
+        if page_category == 'overview':
+            # 사업개요 처리
+            self._process_overview(page_full_text, page_tables, page_num, raw_data_id)
+
+        elif page_category == 'performance':
+
+            # 페이지 텍스트에서 정성적 성과 추출
+            qualitative = self._extract_qualitative_achievements(page_full_text, page_num)
+            if qualitative:
+                self.data['performances'].extend(qualitative)
+                self.validation_stats['normalized_records'] += len(qualitative)
+
+            # 테이블 처리 (성과 또는 예산)
+            for idx, table in enumerate(page_tables):
+                rows = table.get('data', [])
+                if not rows:
+                    continue
+
+                # 테이블 타입 감지
+                header_text = ' '.join(str(c) for c in rows[0]).lower()
+
+                # 예산 테이블인지 확인 (performance 카테고리에 예산 테이블이 있을 수 있음)
+                if '사업비' in header_text or ('구분' in header_text and '실적' in header_text and '계획' in header_text):
+                    # 예산 테이블
+                    table_raw_id = self._save_raw_data('plan', table, page_num, idx)
+                    normalized = self._normalize_budget_data(rows, table_raw_id)
+                    self.data['budgets'].extend(normalized)
+                    self.validation_stats['normalized_records'] += len(normalized)
+                else:
+                    # 성과 테이블
+                    table_raw_id = self._save_raw_data('performance', table, page_num, idx)
+                    normalized = self._normalize_performance_table(rows, table_raw_id)
+                    self.data['performances'].extend(normalized)
+                    self.validation_stats['normalized_records'] += len(normalized)
+
+                self.validation_stats['processed_tables'] += 1
+
+        elif page_category == 'plan':
+
+            # 테이블 처리
+            for idx, table in enumerate(page_tables):
+                rows = table.get('data', [])
+                if not rows:
+                    continue
+
+                table_raw_id = self._save_raw_data('plan', table, page_num, idx)
+
+                # 테이블 타입 감지
+                header_text = ' '.join(str(c) for c in rows[0]).lower()
+
+                if '일정' in header_text or '분기' in header_text or '추진' in header_text:
+                    # 일정 테이블
+                    for row in rows[1:]:
+                        if len(row) >= 2:
+                            period = str(row[0]).strip()
+                            task = str(row[1]).strip() if len(row) > 1 else ""
+                            detail = str(row[2]).strip() if len(row) > 2 else ""
+
+                            if period and '구분' not in period:
+                                normalized = self._normalize_schedule_data(
+                                    period, task, detail, table_raw_id
+                                )
+                                self.data['schedules'].extend(normalized)
+                                self.validation_stats['normalized_records'] += len(normalized)
+
+                elif '예산' in header_text or '사업비' in header_text:
+                    # 예산 테이블
+                    normalized = self._normalize_budget_data(rows, table_raw_id)
+                    self.data['budgets'].extend(normalized)
+                    self.validation_stats['normalized_records'] += len(normalized)
+
+                self.validation_stats['processed_tables'] += 1
+
+    def _warn_duplicate_plan_ids(self) -> None:
+        """TEMP가 아닌 같은 PLAN_ID가 서로 다른 사업 2건 이상에 배정되면 경고 (잘못된 매칭 의심)"""
+        by_plan_id: Dict[str, List[Dict]] = {}
+        for plan_data in self.data['plan_data']:
+            plan_id = plan_data.get('PLAN_ID')
+            if not plan_id or str(plan_id).startswith('TEMP_'):
+                continue
+            by_plan_id.setdefault(plan_id, []).append(plan_data)
+
+        for plan_id, records in by_plan_id.items():
+            if len(records) < 2 or plan_id in self._warned_duplicate_plan_ids:
+                continue
+            self._warned_duplicate_plan_ids.add(plan_id)
+            names = ', '.join(f"'{r.get('BIZ_NM')}/{r.get('DETAIL_BIZ_NM')}'" for r in records)
+            logger.warning(
+                f"⚠️ 같은 PLAN_ID {plan_id}가 사업 {len(records)}건에 배정됨 - 매칭 오류 가능성, 확인 필요: {names}"
+            )
 
     def normalize(self, json_data: Dict) -> bool:
         """JSON 데이터 정규화 (전체 처리)"""
@@ -1267,132 +1420,16 @@ class GovernmentStandardNormalizer:
             # 페이지별 처리
             pages_data = json_data.get('pages', [])
             self.validation_stats['total_pages'] = len(pages_data)
+            errors_before = len(self.validation_stats['errors'])
 
             for page in pages_data:
                 page_num = page.get('page_number', 1)
-                page_category = page.get('category')
-                page_sub_project = page.get('sub_project')
-                page_full_text = page.get('full_text', '')
-                page_tables = page.get('tables', [])
-
-                self.validation_stats['total_tables'] += len(page_tables)
-
-                # sub_project가 페이지에 명시되어 있으면 설정/전환 (null이 아닐 때만)
-                if page_sub_project:
-                    # 이미 등록된 내역사업인지 체크 (BIZ_NM = 내역사업명)
-                    existing_project = None
-                    for plan_data in self.data['plan_data']:
-                        # BIZ_NM(내역사업명)으로 매칭
-                        if plan_data['BIZ_NM'] == page_sub_project:
-                            existing_project = plan_data
-                            break
-
-                    if existing_project:
-                        # 기존 프로젝트로 전환
-                        if self.current_context.get('sub_project_id') != existing_project['_internal_id']:
-                            self.current_context['sub_project_id'] = existing_project['_internal_id']
-                            logger.info(f"[SWITCH] 내역사업 전환: {page_sub_project} (PLAN_ID: {existing_project['PLAN_ID']})")
-                    else:
-                        # 새로운 내역사업 처리
-                        self._process_sub_project(page_full_text, page_tables)
-                elif '내역사업명' in page_full_text or '세부사업명' in page_full_text:
-                    # 페이지에 sub_project 정보가 없지만 텍스트에 있으면 찾기
-                    self._process_sub_project(page_full_text, page_tables)
-                # else: 내역사업 정보가 없으면 이전 페이지의 sub_project_id를 유지
-
-                # sub_project_id가 여전히 없으면 경고 후 건너뛰기
-                if not self.current_context.get('sub_project_id'):
-                    logger.debug(f" 페이지 {page_num}: sub_project_id 없음, 건너뜀")
-                    continue
-
-                # 원본 데이터 저장
-                raw_data_id = self._save_raw_data(
-                    page_category or 'unknown',
-                    {'full_text': page_full_text, 'tables': page_tables},
-                    page_num,
-                    0
-                )
-
-                # ⭐ 대표성과는 모든 페이지에서 추출 (category와 무관)
-                if self.current_context.get('sub_project_id'):
-                    # 대표성과 추출
-                    if '① 대표성과' in page_full_text:
-                        achievements = self._extract_key_achievements(page_full_text, page_num)
-                        self.data['achievements'].extend(achievements)
-
-                # 카테고리별 처리
-                if page_category == 'overview':
-                    # 사업개요 처리
-                    self._process_overview(page_full_text, page_tables, page_num, raw_data_id)
-
-                elif page_category == 'performance':
-
-                    # 페이지 텍스트에서 정성적 성과 추출
-                    qualitative = self._extract_qualitative_achievements(page_full_text, page_num)
-                    if qualitative:
-                        self.data['performances'].extend(qualitative)
-                        self.validation_stats['normalized_records'] += len(qualitative)
-
-                    # 테이블 처리 (성과 또는 예산)
-                    for idx, table in enumerate(page_tables):
-                        rows = table.get('data', [])
-                        if not rows:
-                            continue
-
-                        # 테이블 타입 감지
-                        header_text = ' '.join(str(c) for c in rows[0]).lower()
-
-                        # 예산 테이블인지 확인 (performance 카테고리에 예산 테이블이 있을 수 있음)
-                        if '사업비' in header_text or ('구분' in header_text and '실적' in header_text and '계획' in header_text):
-                            # 예산 테이블
-                            table_raw_id = self._save_raw_data('plan', table, page_num, idx)
-                            normalized = self._normalize_budget_data(rows, table_raw_id)
-                            self.data['budgets'].extend(normalized)
-                            self.validation_stats['normalized_records'] += len(normalized)
-                        else:
-                            # 성과 테이블
-                            table_raw_id = self._save_raw_data('performance', table, page_num, idx)
-                            normalized = self._normalize_performance_table(rows, table_raw_id)
-                            self.data['performances'].extend(normalized)
-                            self.validation_stats['normalized_records'] += len(normalized)
-
-                        self.validation_stats['processed_tables'] += 1
-
-                elif page_category == 'plan':
-
-                    # 테이블 처리
-                    for idx, table in enumerate(page_tables):
-                        rows = table.get('data', [])
-                        if not rows:
-                            continue
-
-                        table_raw_id = self._save_raw_data('plan', table, page_num, idx)
-
-                        # 테이블 타입 감지
-                        header_text = ' '.join(str(c) for c in rows[0]).lower()
-
-                        if '일정' in header_text or '분기' in header_text or '추진' in header_text:
-                            # 일정 테이블
-                            for row in rows[1:]:
-                                if len(row) >= 2:
-                                    period = str(row[0]).strip()
-                                    task = str(row[1]).strip() if len(row) > 1 else ""
-                                    detail = str(row[2]).strip() if len(row) > 2 else ""
-
-                                    if period and '구분' not in period:
-                                        normalized = self._normalize_schedule_data(
-                                            period, task, detail, table_raw_id
-                                        )
-                                        self.data['schedules'].extend(normalized)
-                                        self.validation_stats['normalized_records'] += len(normalized)
-
-                        elif '예산' in header_text or '사업비' in header_text:
-                            # 예산 테이블
-                            normalized = self._normalize_budget_data(rows, table_raw_id)
-                            self.data['budgets'].extend(normalized)
-                            self.validation_stats['normalized_records'] += len(normalized)
-
-                        self.validation_stats['processed_tables'] += 1
+                try:
+                    self._normalize_page(page)
+                except Exception as e:
+                    # 한 페이지 오류로 문서 전체 처리가 중단되지 않도록 해당 페이지만 건너뜀
+                    self.validation_stats['errors'].append((page_num, str(e)))
+                    logger.error(f"[PAGE ERROR] 페이지 {page_num} 처리 중 오류 - 이 페이지만 건너뜀: {e}", exc_info=True)
 
             #  최종 단계: "미분류" NATION_ORGAN_NM 재검색
             logger.info(" 미분류 부처명 재검색 중...")
@@ -1413,128 +1450,66 @@ class GovernmentStandardNormalizer:
                                 logger.info(f" 부처명 발견: {sub_project_name} -> {nation_organ}")
                                 break
 
+            self._warn_duplicate_plan_ids()
+
+            page_errors = len(self.validation_stats['errors']) - errors_before
+            if page_errors:
+                failed_pages = [p for p, _ in self.validation_stats['errors'][errors_before:]]
+                logger.warning(f"⚠️ 오류로 건너뛴 페이지 {page_errors}개: {failed_pages}")
+
             logger.info(f" 정규화 완료: {len(self.data['plan_data'])}개 내역사업")
             return True
 
         except Exception as e:
-            logger.error(f"처리 실패: {e}")
-            import traceback
-            traceback.print_exc()
+            logger.error(f"처리 실패: {e}", exc_info=True)
             return False
+
+    @staticmethod
+    def _write_csv(csv_path: Path, fieldnames: List[str], records: List[Dict]) -> None:
+        """CSV 저장 (0건이어도 헤더만 있는 파일을 써서 이전 실행 결과가 남지 않게 함)"""
+        with open(csv_path, 'w', newline='', encoding='utf-8-sig') as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction='ignore')
+            writer.writeheader()
+            writer.writerows(records)
+        logger.info(f" {csv_path.name} 저장 ({len(records)}건)")
 
     def save_to_csv(self):
         """CSV 저장 - TB_PLAN_DATA 기반 스키마"""
 
-        #  1단계: 하위 테이블에 PLAN_ID 채우기 (plan_id_mapping 사용)
-        for budget in self.data['budgets']:
-            if not budget.get('PLAN_ID') or budget['PLAN_ID'] == '':
-                # _internal_id를 통해 PLAN_ID 찾기 (이미 정규화 단계에서 채워짐)
-                # 하지만 정규화 시 sub_project_id로 저장되었으므로, plan_data에서 찾아야 함
-                pass  # 이미 정규화 단계에서 채워져 있어야 함
-
-        for schedule in self.data['schedules']:
-            if not schedule.get('PLAN_ID') or schedule['PLAN_ID'] == '':
-                pass  # 이미 정규화 단계에서 채워져 있어야 함
-
-        for performance in self.data['performances']:
-            if not performance.get('PLAN_ID') or performance['PLAN_ID'] == '':
-                pass  # 이미 정규화 단계에서 채워져 있어야 함
-
-        for achievement in self.data['achievements']:
-            if not achievement.get('PLAN_ID') or achievement['PLAN_ID'] == '':
-                pass  # 이미 정규화 단계에서 채워져 있어야 함
-
-        #  2단계: TB_PLAN_DATA 집계 필드 계산
+        #  TB_PLAN_DATA 집계 필드 계산 (하위 테이블 → TB_PLAN_DATA)
         self._aggregate_plan_data_fields()
 
-
-        # TB_PLAN_DATA (회사 기존 43개 컬럼, _internal_id 제외)
+        # TB_PLAN_DATA (회사 기존 컬럼, '_'로 시작하는 내부 키 제외)
         if self.data['plan_data']:
-            csv_path = self.output_dir / "TB_PLAN_DATA.csv"
-            with open(csv_path, 'w', newline='', encoding='utf-8-sig') as f:
-                # _internal_id 제외한 전체 컬럼
-                fieldnames = [k for k in self.data['plan_data'][0].keys()
-                            if k != '_internal_id']
-                writer = csv.DictWriter(f, fieldnames=fieldnames)
-                writer.writeheader()
-                for record in self.data['plan_data']:
-                    row = {k: v for k, v in record.items()
-                          if k != '_internal_id'}
-                    writer.writerow(row)
-            logger.info(f" TB_PLAN_DATA.csv 저장 ({len(self.data['plan_data'])}건)")
+            plan_fieldnames = [k for k in self.data['plan_data'][0].keys() if not k.startswith('_')]
+        else:
+            plan_fieldnames = list(self.PLAN_DATA_COLUMNS)
+        plan_rows = [{k: v for k, v in record.items() if not k.startswith('_')}
+                     for record in self.data['plan_data']]
+        self._write_csv(self.output_dir / "TB_PLAN_DATA.csv", plan_fieldnames, plan_rows)
 
-        # TB_PLAN_BUDGET
-        if self.data['budgets']:
-            csv_path = self.output_dir / "TB_PLAN_BUDGET.csv"
-            with open(csv_path, 'w', newline='', encoding='utf-8-sig') as f:
-                #  PLAN_ID를 첫 번째 컬럼으로
-                fieldnames = ['PLAN_ID', 'BUDGET_YEAR', 'CATEGORY', 'TOTAL_AMOUNT',
-                             'GOV_AMOUNT', 'PRIVATE_AMOUNT', 'LOCAL_AMOUNT', 'ETC_AMOUNT',
-                             'PERFORM_PRC', 'PLAN_PRC']
-                writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction='ignore')
-                writer.writeheader()
-                writer.writerows(self.data['budgets'])
-            logger.info(f" TB_PLAN_BUDGET.csv 저장 ({len(self.data['budgets'])}건)")
+        # 하위 테이블 (PLAN_ID를 첫 번째 컬럼으로)
+        self._write_csv(self.output_dir / "TB_PLAN_BUDGET.csv", self.BUDGET_COLUMNS, self.data['budgets'])
+        self._write_csv(self.output_dir / "TB_PLAN_SCHEDULE.csv", self.SCHEDULE_COLUMNS, self.data['schedules'])
+        self._write_csv(self.output_dir / "TB_PLAN_PERFORMANCE.csv", self.PERFORMANCE_COLUMNS, self.data['performances'])
+        self._write_csv(self.output_dir / "TB_PLAN_ACHIEVEMENTS.csv", self.ACHIEVEMENT_COLUMNS, self.data['achievements'])
 
-        # TB_PLAN_SCHEDULE
-        if self.data['schedules']:
-            csv_path = self.output_dir / "TB_PLAN_SCHEDULE.csv"
-            with open(csv_path, 'w', newline='', encoding='utf-8-sig') as f:
-                #  PLAN_ID를 첫 번째 컬럼으로
-                fieldnames = ['PLAN_ID', 'SCHEDULE_YEAR', 'QUARTER', 'TASK_NAME',
-                             'TASK_CONTENT', 'START_DATE', 'END_DATE']
-                writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction='ignore')
-                writer.writeheader()
-                writer.writerows(self.data['schedules'])
-            logger.info(f" TB_PLAN_SCHEDULE.csv 저장 ({len(self.data['schedules'])}건)")
-
-        # TB_PLAN_PERFORMANCE
-        if self.data['performances']:
-            csv_path = self.output_dir / "TB_PLAN_PERFORMANCE.csv"
-            with open(csv_path, 'w', newline='', encoding='utf-8-sig') as f:
-                #  PLAN_ID를 첫 번째 컬럼으로
-                fieldnames = ['PLAN_ID', 'PERFORMANCE_YEAR', 'PERFORMANCE_TYPE', 'CATEGORY',
-                             'INDICATOR_NAME', 'TARGET_VALUE', 'ACTUAL_VALUE', 'UNIT',
-                             'ORIGINAL_TEXT', 'VALUE']
-                writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction='ignore')
-                writer.writeheader()
-                writer.writerows(self.data['performances'])
-            logger.info(f" TB_PLAN_PERFORMANCE.csv 저장 ({len(self.data['performances'])}건)")
-
-        # TB_PLAN_ACHIEVEMENTS
-        if self.data['achievements']:
-            csv_path = self.output_dir / "TB_PLAN_ACHIEVEMENTS.csv"
-            with open(csv_path, 'w', newline='', encoding='utf-8-sig') as f:
-                #  PLAN_ID를 첫 번째 컬럼으로 명시적 순서 지정
-                fieldnames = ['PLAN_ID', 'ACHIEVEMENT_YEAR', 'ACHIEVEMENT_TYPE',
-                             'TITLE', 'DESCRIPTION', 'PAGE_NUMBER']
-                writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction='ignore')
-                writer.writeheader()
-                writer.writerows(self.data['achievements'])
-            logger.info(f" TB_PLAN_ACHIEVEMENTS.csv 저장 ({len(self.data['achievements'])}건)")
-
-        # 원본 데이터 (감사용)
-        if self.data['raw_data']:
-            csv_path = self.output_dir / "raw_data.csv"
-            with open(csv_path, 'w', newline='', encoding='utf-8-sig') as f:
-                writer = csv.DictWriter(f, fieldnames=self.data['raw_data'][0].keys())
-                writer.writeheader()
-                writer.writerows(self.data['raw_data'])
-            logger.info(f" raw_data.csv 저장 ({len(self.data['raw_data'])}건)")
+        # 원본 데이터 (감사용, DB 적재 안함)
+        self._write_csv(self.output_dir / "raw_data.csv", self.RAW_DATA_COLUMNS, self.data['raw_data'])
 
     def print_statistics(self):
         """통계 출력"""
         print("\n" + "="*80)
-        print("� 정부 표준 정규화 완료 (TB_PLAN_DATA + 하위 테이블)")
+        print("정부 표준 정규화 완료 (TB_PLAN_DATA + 하위 테이블)")
         print("="*80)
 
-        print(f"\n� 내역사업 (TB_PLAN_DATA): {len(self.data['plan_data'])}개")
+        print(f"\n내역사업 (TB_PLAN_DATA): {len(self.data['plan_data'])}개")
         for plan_data in self.data['plan_data'][:10]:  # 처음 10개만 표시
             print(f"  - {plan_data['BIZ_NM']} (PLAN_ID: {plan_data['PLAN_ID']})")
         if len(self.data['plan_data']) > 10:
             print(f"  ... 외 {len(self.data['plan_data']) - 10}개")
 
-        print(f"\n� Oracle 테이블별 데이터 통계:")
+        print(f"\nOracle 테이블별 데이터 통계:")
         print(f"  TB_PLAN_DATA:        {len(self.data['plan_data'])}건")
         print(f"  TB_PLAN_BUDGET:      {len(self.data['budgets'])}건")
         print(f"  TB_PLAN_SCHEDULE:    {len(self.data['schedules'])}건")
@@ -1542,11 +1517,113 @@ class GovernmentStandardNormalizer:
         print(f"  TB_PLAN_ACHIEVEMENTS: {len(self.data['achievements'])}건")
         print(f"  raw_data (감사용):    {len(self.data['raw_data'])}건")
 
+        errors = self.validation_stats['errors']
+        if errors:
+            print(f"\n⚠️ 오류로 건너뛴 페이지: {len(errors)}개")
+            for page_num, message in errors[:10]:
+                print(f"  - 페이지 {page_num}: {message}")
+            if len(errors) > 10:
+                print(f"  ... 외 {len(errors) - 10}개")
+
         print("="*80 + "\n")
+
+
+def normalize_json_files(json_files: Iterable, output_dir, db_config: Optional[Dict[str, Any]] = None,
+                         progress: Optional[Callable[[str], None]] = None) -> GovernmentStandardNormalizer:
+    """
+    여러 JSON 파일을 하나의 normalizer로 정규화하고 CSV로 저장 (main.py / streamlit_app.py 공용)
+
+    1. JSON 로드 (실패한 파일은 로그 후 건너뜀)
+    2. db_config가 있으면 DB에 연결해 기존 TB_PLAN_DATA로 PLAN_ID 매칭 (연결 실패 시 매칭 없이 진행)
+    3. 파일명의 연도(20XX)를 문서 연도로 반영 후 normalize
+    4. save_to_csv
+
+    Args:
+        json_files: JSON 파일 경로 목록
+        output_dir: CSV 출력 디렉토리
+        db_config: 읽기용 DB 설정 (None이면 매칭 없이 TEMP_ PLAN_ID 사용)
+        progress: 진행 메시지를 받는 선택적 콜백
+
+    Returns:
+        정규화가 끝난 GovernmentStandardNormalizer
+
+    Raises:
+        ValueError: 로드된 JSON이 하나도 없을 때
+    """
+    def report(message: str) -> None:
+        logger.info(message)
+        if progress:
+            progress(message)
+
+    json_paths = [Path(f) for f in json_files]
+
+    # 1. JSON 로드
+    loaded = []
+    for i, json_file in enumerate(json_paths, 1):
+        report(f"📂 JSON 로드 중: {json_file.name} ({i}/{len(json_paths)})")
+        try:
+            with open(json_file, 'r', encoding='utf-8') as f:
+                loaded.append((json_file, json.load(f)))
+        except Exception as e:
+            logger.error(f"JSON 로드 실패 {json_file.name}: {e}")
+
+    if not loaded:
+        raise ValueError("로드된 JSON이 없습니다.")
+
+    # 2. DB 연결 (PLAN_ID 매칭용, 선택)
+    db_manager = None
+    if db_config:
+        try:
+            from oracle_db_manager import OracleDBManager  # DB 드라이버가 없어도 CSV 생성은 가능하도록 지연 import
+            db_manager = OracleDBManager(db_config)
+            db_manager.connect()
+            report("🔗 DB 연결 (PLAN_ID 매칭용)")
+        except Exception as e:
+            logger.warning(f"⚠️ DB 연결 실패 - PLAN_ID 매칭 없이 진행 (TEMP_ ID 사용): {e}")
+            if db_manager:
+                db_manager.close()
+            db_manager = None
+
+    try:
+        normalizer = GovernmentStandardNormalizer(
+            str(loaded[0][0]),
+            str(output_dir),
+            db_manager=db_manager
+        )
+
+        # 3. 각 JSON 정규화
+        for json_file, json_data in loaded:
+            report(f"📋 정규화 중: {json_file.name}")
+
+            # 파일명에서 연도 추출
+            year_match = re.search(r'(20\d{2})', json_file.stem)
+            if year_match:
+                doc_year = int(year_match.group(1))
+                normalizer.current_context['document_year'] = doc_year
+                normalizer.current_context['performance_year'] = doc_year - 1
+                normalizer.current_context['plan_year'] = doc_year
+                logger.info(f"   📅 연도: {doc_year}년")
+
+            if not normalizer.normalize(json_data):
+                logger.error(f"❌ 정규화 실패: {json_file.name}")
+
+        # 4. CSV 저장
+        report("💾 CSV 저장 중...")
+        normalizer.save_to_csv()
+    finally:
+        if db_manager:
+            db_manager.close()
+
+    return normalizer
 
 
 if __name__ == "__main__":
     import sys
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    )
 
     if len(sys.argv) < 2:
         print("사용법: python normalize_government_standard.py <JSON파일경로> [출력디렉토리]")

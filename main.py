@@ -7,61 +7,63 @@ PDF → JSON → 정규화 → Oracle DB 적재 파이프라인
     python main.py                    # input 폴더의 모든 PDF 처리
     python main.py document.pdf       # 특정 PDF 파일만 처리
     python main.py --skip-db          # DB 적재 건너뛰기 (CSV만 생성)
+    python main.py --workers 4        # PDF 페이지를 4개 프로세스로 병렬 추출
+    python main.py --replace          # 이미 적재된 사업의 하위 데이터를 지우고 다시 적재
 """
 
 import sys
-import io
-import json
-import re
 from pathlib import Path
 import logging
 from datetime import datetime
-from typing import List
+from typing import List, Optional
 import argparse
 
-# UTF-8 출력 설정 (Windows cp949 에러 방지)
-if sys.stdout.encoding != 'utf-8':
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
-if sys.stderr.encoding != 'utf-8':
-    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
+# UTF-8 출력 설정 (Windows cp949 에러 방지) - 가능한 경우에만 스트림 설정 변경
+for _stream in (sys.stdout, sys.stderr):
+    if _stream is not None and hasattr(_stream, 'reconfigure') and (_stream.encoding or '').lower() != 'utf-8':
+        try:
+            _stream.reconfigure(encoding='utf-8', errors='replace')
+        except (ValueError, OSError):
+            pass
 
 # 핵심 모듈
 from extract_pdf_to_json import extract_pdf_to_json
-from normalize_government_standard import GovernmentStandardNormalizer
+from normalize_government_standard import normalize_json_files
 from config import (
     INPUT_DIR,
     OUTPUT_DIR,
-    NORMALIZED_OUTPUT_GOVERNMENT_DIR
+    NORMALIZED_OUTPUT_GOVERNMENT_DIR,
+    ORACLE_CONFIG_READ,
+    ORACLE_CONFIG_WRITE,
+    missing_db_settings,
 )
 
-# DB 모듈 (선택적)
+# DB 모듈 (선택적 - oracledb 드라이버가 없으면 CSV만 생성)
 try:
     from load_oracle_direct import OracleDirectLoader
-    from oracle_db_manager import OracleDBManager
-    from config import ORACLE_CONFIG, ORACLE_CONFIG_DEV
     DB_AVAILABLE = True
+    DB_IMPORT_ERROR = None
 except ImportError as e:
     DB_AVAILABLE = False
-    print(f"⚠️ DB 모듈 로드 실패 (CSV만 생성): {e}")
+    DB_IMPORT_ERROR = e
 
-# 로깅 설정
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s'
-)
 logger = logging.getLogger(__name__)
 
 
 class PDFtoDBPipeline:
     """PDF → DB 파이프라인"""
-    
-    def __init__(self, skip_db: bool = False):
+
+    def __init__(self, skip_db: bool = False, workers: int = 1, replace: bool = False):
         """
         Args:
             skip_db: DB 적재 건너뛰기
+            workers: PDF → JSON 페이지 병렬 처리 프로세스 수
+            replace: 이미 적재된 사업의 하위 데이터를 지우고 다시 적재
         """
-        self.skip_db = skip_db or not DB_AVAILABLE
-        
+        self.workers = max(1, workers)
+        self.replace = replace
+        self.skip_db = skip_db or not self._db_ready(skip_db)
+
         # 디렉토리 설정
         self.input_dir = Path(INPUT_DIR)
         self.output_dir = Path(OUTPUT_DIR)
@@ -72,6 +74,9 @@ class PDFtoDBPipeline:
         self.output_dir.mkdir(exist_ok=True)
         self.normalized_dir.mkdir(exist_ok=True)
 
+        # 이번 실행에서 생성된 JSON 파일
+        self.json_files: List[Path] = []
+
         # 통계
         self.stats = {
             'start_time': datetime.now(),
@@ -80,10 +85,30 @@ class PDFtoDBPipeline:
             'failed': 0,
             'total_records': 0,
             'db_loaded': False,
+            'db_failed': False,
             'matched': 0,
-            'unmatched': 0
+            'unmatched': 0,
+            'db_records': 0,
+            'db_skipped': 0,
+            'db_failed_rows': 0,
         }
-    
+
+    @staticmethod
+    def _db_ready(skip_db: bool) -> bool:
+        """DB 적재 가능 여부 확인 (불가능하면 이유를 안내하고 False)"""
+        if skip_db:
+            return False
+        if not DB_AVAILABLE:
+            logger.warning(f"⚠️ DB 모듈 로드 실패 - CSV만 생성합니다: {DB_IMPORT_ERROR}")
+            logger.warning("   'pip install -r requirements.txt'로 oracledb 설치 여부를 확인하세요.")
+            return False
+        missing = missing_db_settings()
+        if missing:
+            logger.warning(f"⚠️ DB 비밀번호 환경변수가 설정되지 않아 DB 없이(CSV만) 진행합니다: {', '.join(missing)}")
+            logger.warning("   프로젝트 폴더에서 .env.example을 복사해 .env를 만들고 값을 채우세요. (예: cp .env.example .env)")
+            return False
+        return True
+
     def clean_previous_data(self):
         """이전 실행 데이터 정리"""
         logger.info("=" * 80)
@@ -110,101 +135,54 @@ class PDFtoDBPipeline:
 
         logger.info(f"✅ {cleaned}개 파일 정리 완료\n")
 
-    def process_pdf(self, pdf_path: Path) -> bool:
-        """단일 PDF 처리"""
+    def process_pdf(self, pdf_path: Path) -> Optional[Path]:
+        """단일 PDF 처리 (PDF → JSON). 성공하면 생성된 JSON 경로 반환"""
         try:
             logger.info(f"\n{'=' * 60}")
             logger.info(f"📄 처리 중: {pdf_path.name}")
             logger.info(f"{'=' * 60}")
-            
+
             # 1. PDF → JSON
             logger.info("1️⃣ PDF → JSON 변환")
-            json_data = extract_pdf_to_json(str(pdf_path), str(self.output_dir))
-            
+            json_data = extract_pdf_to_json(str(pdf_path), str(self.output_dir), workers=self.workers)
+
             if not json_data:
                 logger.error("JSON 변환 실패")
-                return False
-            
+                return None
+
             json_file = self.output_dir / f"{pdf_path.stem}.json"
             logger.info(f"   ✅ JSON 생성: {json_file.name}")
-            
-            return True
-            
+
+            return json_file
+
         except Exception as e:
             logger.error(f"처리 실패: {e}")
-            return False
+            return None
 
     def normalize_all(self) -> bool:
-        """모든 JSON 정규화"""
+        """이번 실행에서 생성된 JSON 정규화"""
         logger.info("\n" + "=" * 60)
         logger.info("2️⃣ 데이터 정규화")
         logger.info("=" * 60)
 
-        json_files = list(self.output_dir.glob("*.json"))
-        json_files = [f for f in json_files if not f.name.startswith('batch_')]
-
-        if not json_files:
-            logger.error(f"❌ {self.output_dir}에 JSON 파일이 없습니다.")
+        if not self.json_files:
+            logger.error("❌ 정규화할 JSON 파일이 없습니다.")
             return False
 
-        logger.info(f"📂 {len(json_files)}개 JSON 파일 발견")
+        logger.info(f"📂 {len(self.json_files)}개 JSON 파일 정규화")
 
-        # JSON 데이터 로드
-        all_json_data = []
-        for json_file in json_files:
-            try:
-                with open(json_file, 'r', encoding='utf-8') as f:
-                    json_data = json.load(f)
-                    all_json_data.append((json_file, json_data))
-            except Exception as e:
-                logger.error(f"JSON 로드 실패 {json_file.name}: {e}")
-
-        if not all_json_data:
-            logger.error("로드된 JSON이 없습니다.")
+        try:
+            normalizer = normalize_json_files(
+                self.json_files,
+                self.normalized_dir,
+                db_config=None if self.skip_db else ORACLE_CONFIG_READ,
+            )
+        except Exception as e:
+            logger.error(f"❌ 정규화 실패: {e}", exc_info=True)
             return False
-
-        # DB 연결 (PLAN_ID 매칭용)
-        db_manager = None
-        if not self.skip_db and DB_AVAILABLE:
-            try:
-                db_manager = OracleDBManager(ORACLE_CONFIG)
-                db_manager.connect()
-                logger.info("🔗 DB 연결 (PLAN_ID 매칭용)")
-            except Exception as e:
-                logger.warning(f"⚠️ DB 연결 실패: {e}")
-                db_manager = None
-
-        # Normalizer 초기화
-        normalizer = GovernmentStandardNormalizer(
-            str(json_files[0]),
-            str(self.normalized_dir),
-            db_manager=db_manager
-        )
-
-        # 각 JSON 파일 처리
-        for json_file, json_data in all_json_data:
-            logger.info(f"📋 정규화 중: {json_file.name}")
-
-            # 파일명에서 연도 추출
-            year_match = re.search(r'(20\d{2})', json_file.stem)
-            if year_match:
-                doc_year = int(year_match.group(1))
-                normalizer.current_context['document_year'] = doc_year
-                normalizer.current_context['performance_year'] = doc_year - 1
-                normalizer.current_context['plan_year'] = doc_year
-                logger.info(f"   📅 연도: {doc_year}년")
-
-            normalizer.normalize(json_data)
-
-        # CSV 저장
-        normalizer.save_to_csv()
-
-        # DB 연결 종료
-        if db_manager:
-            db_manager.close()
 
         # 통계 업데이트
-        for table_name, records in normalizer.data.items():
+        for records in normalizer.data.values():
             if isinstance(records, list):
                 self.stats['total_records'] += len(records)
 
@@ -219,64 +197,72 @@ class PDFtoDBPipeline:
             logger.info("\n⏭️ DB 적재 건너뜀")
             return True
 
-        if not DB_AVAILABLE:
-            logger.warning("⚠️ DB 모듈이 로드되지 않았습니다.")
-            return False
-
+        loader = None
         try:
             logger.info("\n" + "=" * 80)
             logger.info("3️⃣ Oracle 데이터베이스 적재")
             logger.info("=" * 80)
 
             loader = OracleDirectLoader(
-                db_config_read=ORACLE_CONFIG,
-                db_config_write=ORACLE_CONFIG_DEV,
-                csv_dir=str(self.normalized_dir)
+                db_config_read=ORACLE_CONFIG_READ,
+                db_config_write=ORACLE_CONFIG_WRITE,
+                csv_dir=str(self.normalized_dir),
+                replace=self.replace,
             )
             loader.connect()
 
             logger.info("\n📋 적재 흐름:")
-            logger.info("   1️⃣ BICS.TB_PLAN_DATA 조회 (매칭용)")
-            logger.info("   2️⃣ CSV와 매칭 (YEAR + BIZ_NM + DETAIL_BIZ_NM)")
+            logger.info("   1️⃣ BICS.TB_PLAN_DATA 중 BICS_DEV에 없는 사업 복사 (FK용)")
+            logger.info("   2️⃣ 정규화 단계에서 매칭된 PLAN_ID 확인 (TEMP_는 제외)")
             logger.info("   3️⃣ 하위 테이블 적재 → BICS_DEV")
 
             loader.load_with_matching()
 
             # 통계
             stats = loader.load_stats
+            skipped = stats['skipped_unmatched'] + stats['skipped_existing'] + stats['skipped_invalid']
             logger.info(f"\n✅ 적재 완료: {stats['total_records']:,}건")
             logger.info(f"   - 매칭 성공: {stats['matched']}건")
             logger.info(f"   - 매칭 실패: {stats['unmatched']}건")
-
-            loader.close()
+            logger.info(f"   - 건너뜀: {skipped}건 / 실패: {stats['failed']}건")
 
             self.stats['db_loaded'] = True
             self.stats['matched'] = stats['matched']
             self.stats['unmatched'] = stats['unmatched']
+            self.stats['db_records'] = stats['total_records']
+            self.stats['db_skipped'] = skipped
+            self.stats['db_failed_rows'] = stats['failed']
 
             return True
 
         except Exception as e:
-            logger.error(f"❌ Oracle DB 적재 실패: {e}")
-            import traceback
-            logger.error(traceback.format_exc())
+            logger.error(f"❌ Oracle DB 적재 실패: {e}", exc_info=True)
+            self.stats['db_failed'] = True
             return False
+        finally:
+            if loader:
+                loader.close()
 
-    def run(self, pdf_files: List[str] = None):
+    def run(self, pdf_files: List[str] = None) -> bool:
         """파이프라인 실행"""
         logger.info("\n" + "=" * 80)
         logger.info("🚀 PDF to Database 파이프라인 시작")
         logger.info("=" * 80)
-        
+
         # 이전 데이터 정리
         self.clean_previous_data()
 
         # PDF 파일 찾기
         if pdf_files:
-            pdf_list = [Path(f) for f in pdf_files if Path(f).exists()]
+            pdf_list = []
+            for f in pdf_files:
+                if Path(f).exists():
+                    pdf_list.append(Path(f))
+                else:
+                    logger.warning(f"⚠️ 파일을 찾을 수 없어 건너뜀: {f}")
         else:
             pdf_list = list(self.input_dir.glob("*.pdf"))
-        
+
         if not pdf_list:
             logger.error(f"❌ 처리할 PDF 파일이 없습니다!")
             logger.error(f"   '{self.input_dir}' 폴더에 PDF 파일을 넣어주세요.")
@@ -287,8 +273,10 @@ class PDFtoDBPipeline:
         # 1단계: PDF → JSON
         for pdf_path in pdf_list:
             self.stats['pdf_files'].append(pdf_path.name)
-            if self.process_pdf(pdf_path):
+            json_file = self.process_pdf(pdf_path)
+            if json_file:
                 self.stats['processed'] += 1
+                self.json_files.append(json_file)
             else:
                 self.stats['failed'] += 1
 
@@ -296,28 +284,35 @@ class PDFtoDBPipeline:
             logger.error("❌ 처리된 PDF가 없습니다.")
             return False
 
-        # 2단계: JSON → CSV 정규화
+        # 2단계: JSON → CSV 정규화 (이번 실행에서 변환에 성공한 JSON만)
         if not self.normalize_all():
             logger.error("❌ 정규화 실패")
             return False
 
         # 3단계: DB 적재
-        if not self.skip_db:
-            self.load_to_database()
+        db_ok = self.load_to_database()
 
         # 최종 통계
         elapsed = (datetime.now() - self.stats['start_time']).total_seconds()
-        
+
+        if self.stats['db_loaded']:
+            db_status = (f"✅ 적재 {self.stats['db_records']:,}건 / 건너뜀 {self.stats['db_skipped']:,}건 / "
+                         f"실패 {self.stats['db_failed_rows']:,}건")
+        elif self.stats['db_failed']:
+            db_status = "❌ 실패"
+        else:
+            db_status = "⏭️ 건너뜀"
+
         logger.info("\n" + "=" * 80)
         logger.info("📊 처리 결과")
         logger.info("=" * 80)
         logger.info(f"PDF 처리: {self.stats['processed']}/{len(pdf_list)} 성공")
         logger.info(f"총 레코드: {self.stats['total_records']:,}건")
-        logger.info(f"DB 적재: {'✅' if self.stats['db_loaded'] else '⏭️ 건너뜀'}")
+        logger.info(f"DB 적재: {db_status}")
         logger.info(f"소요 시간: {elapsed:.1f}초")
         logger.info("=" * 80 + "\n")
 
-        return True
+        return db_ok
 
 
 def main():
@@ -330,32 +325,55 @@ def main():
   python main.py                    # input 폴더의 모든 PDF 처리
   python main.py doc1.pdf doc2.pdf  # 특정 PDF 파일 처리
   python main.py --skip-db          # DB 적재 건너뛰기 (CSV만 생성)
+  python main.py --workers 4        # PDF 페이지를 4개 프로세스로 병렬 추출 (큰 PDF에서 빠름)
+  python main.py --replace          # 이미 적재된 사업의 하위 데이터를 지우고 다시 적재
+
+DB 접속 정보는 환경변수(.env)로 설정합니다: .env.example을 복사해 .env를 만드세요.
         """
     )
-    
+
     parser.add_argument(
         'pdf_files',
         nargs='*',
         help='처리할 PDF 파일 경로 (생략하면 input 폴더 검색)'
     )
-    
+
     parser.add_argument(
         '--skip-db',
         action='store_true',
         help='데이터베이스 적재 건너뛰기 (CSV만 생성)'
     )
-    
+
+    parser.add_argument(
+        '--workers',
+        type=int,
+        default=1,
+        metavar='N',
+        help='PDF → JSON 변환 시 페이지 병렬 처리 프로세스 수 (기본 1 = 순차)'
+    )
+
+    parser.add_argument(
+        '--replace',
+        action='store_true',
+        help='이미 적재된 사업(PLAN_ID)의 하위 데이터를 지우고 다시 적재 (기본: 건너뜀)'
+    )
+
     args = parser.parse_args()
-    
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s - %(levelname)s - %(message)s'
+    )
+
     # 파이프라인 실행
-    pipeline = PDFtoDBPipeline(skip_db=args.skip_db)
+    pipeline = PDFtoDBPipeline(skip_db=args.skip_db, workers=args.workers, replace=args.replace)
     success = pipeline.run(args.pdf_files)
-    
+
     if success:
         print("\n✅ 파이프라인 완료!")
     else:
         print("\n❌ 파이프라인 실패")
-    
+
     return 0 if success else 1
 
 
