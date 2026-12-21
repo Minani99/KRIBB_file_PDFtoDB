@@ -3,7 +3,7 @@ Oracle 데이터베이스 연결 및 관리 모듈
 """
 import oracledb
 import logging
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, Sequence, Union
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +19,15 @@ class OracleDBManager:
         self.db_config = db_config
         self.connection = None
         self.cursor = None
+
+    def __enter__(self) -> "OracleDBManager":
+        """with 문 지원: 진입 시 연결"""
+        self.connect()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        """with 문 종료 시 연결 해제 (예외는 그대로 전파)"""
+        self.close()
 
     def connect(self):
         """Oracle 데이터베이스 연결"""
@@ -55,7 +64,7 @@ class OracleDBManager:
             logger.error(f"❌ DDL 실행 실패: {error}")
             raise
 
-    def execute_query(self, query: str, params: Optional[Dict or tuple] = None):
+    def execute_query(self, query: str, params: Optional[Union[Dict[str, Any], Sequence[Any]]] = None):
         """
         쿼리 실행 및 커서 반환
 
@@ -109,14 +118,9 @@ class OracleDBManager:
                 logger.info("🔌 Oracle 연결 종료")
         except Exception as e:
             logger.warning(f"연결 종료 중 오류: {e}")
-
-    def close(self):
-        """연결 종료"""
-        if self.cursor:
-            self.cursor.close()
-        if self.connection:
-            self.connection.close()
-        logger.info("🔌 Oracle 연결 종료")
+        finally:
+            self.cursor = None
+            self.connection = None
 
     def table_exists(self, table_name: str) -> bool:
         """테이블 존재 여부 확인"""
@@ -126,7 +130,7 @@ class OracleDBManager:
             WHERE TABLE_NAME = UPPER(:table_name)
         """
         result = self.execute_query(query, (table_name,))
-        return result[0][0] > 0
+        return result.fetchone()[0] > 0
 
     def drop_table(self, table_name: str, cascade: bool = True):
         """테이블 삭제"""
@@ -149,7 +153,7 @@ class OracleDBManager:
             WHERE SUBSTR(PLAN_ID, 1, 4) = :year
         """
         result = self.execute_query(query, (str(year),))
-        max_num = result[0][0]
+        max_num = result.fetchone()[0]
 
         if max_num is None:
             next_num = 1
@@ -163,5 +167,5 @@ class OracleDBManager:
         """PLAN_ID 존재 여부 확인"""
         query = "SELECT COUNT(*) FROM TB_PLAN_DATA WHERE PLAN_ID = :plan_id"
         result = self.execute_query(query, (plan_id,))
-        return result[0][0] > 0
+        return result.fetchone()[0] > 0
 

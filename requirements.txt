@@ -22,8 +22,7 @@ streamlit>=1.30.0  # Streamlit 웹 인터페이스
 
 # ==================== Optional ====================
 
-# Progress Bar
-tqdm>=4.65.0  # 진행률 표시 (선택)
-
 # Environment
-python-dotenv>=1.0.0  # 환경 변수 관리 (선택)
+python-dotenv>=1.0.0  # .env 로드에 사용
+
+# pytest>=8.0  # 테스트 실행용(선택)

@@ -20,6 +20,10 @@ env/
 *.csv
 *.json
 *.pdf
+# 단, 대응표(사람이 확인한 PLAN_ID 짝)와 골든 테스트 데이터는 저장소에 포함
+!plan_id_mapping.csv
+!tests/golden/**/*.csv
+!tests/golden/**/*.json
 
 # 입출력 디렉토리 (데이터만 무시, 폴더 구조는 유지)
 output/*.json
@@ -51,6 +55,7 @@ desktop.ini
 *_backup.*
 check_*.py
 test_*.py
+!tests/test_*.py
 !test_queries.sql
 
 # 문서 (중복/임시)
