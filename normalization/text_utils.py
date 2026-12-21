@@ -6,9 +6,14 @@
   (예: "바이오 의료(R&D)" 와 "바이오의료 R&D" → 둘 다 "바이오의료R&D")
 - extract_bracket_text: 본문의 『부처명』 형태에서 부처명을 꺼냄
 - table_header_text: 표 첫 행을 이어 붙여 소문자로 만든 "표 종류 판별용" 문자열
+- read_text_utf8_or_cp949: 사람이 엑셀로 고칠 수 있는 CSV(대응표, 검토 파일)를 utf-8-sig → cp949 순으로 읽음
 """
 import re
-from typing import List, Optional
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+# 사람이 고치는 CSV의 인코딩 시도 순서 (엑셀 "CSV UTF-8" → 엑셀 기본 "CSV"(한글 Windows = cp949))
+CSV_ENCODINGS = ('utf-8-sig', 'cp949')
 
 # 본문의 『부처명』 패턴
 _BRACKET_RE = re.compile(r'『\s*([^』]+)\s*』')
@@ -70,6 +75,18 @@ def extract_bracket_text(text: str) -> Optional[str]:
     if bracket_match:
         return bracket_match.group(1).strip()
     return None
+
+
+def read_text_utf8_or_cp949(path) -> Tuple[str, str]:
+    """파일 내용과 인코딩 (utf-8-sig → cp949 순으로 시도). 둘 다 실패하면 UnicodeDecodeError"""
+    raw = Path(path).read_bytes()
+    last_error = None
+    for encoding in CSV_ENCODINGS:
+        try:
+            return raw.decode(encoding), encoding
+        except UnicodeDecodeError as e:
+            last_error = e
+    raise last_error
 
 
 def table_header_text(rows: List[List]) -> str:

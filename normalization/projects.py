@@ -1,8 +1,10 @@
 """현재 사업(내역사업) 문맥 관리 - 사업 등록·전환, PLAN_ID 매칭 위임, 개요 반영
 
-- 페이지에 사업명이 나오면: 이미 본 사업이면 그 사업으로 전환(current_context['sub_project_id']),
+- 페이지에 사업명이 나오면: 이미 본 사업(같은 문서 연도)이면 그 사업으로 전환(current_context['sub_project_id']),
   처음 보는 사업이면 PLAN_ID 매칭(matching.py) 후 TB_PLAN_DATA 레코드를 새로 만듦(실패 시 TEMP_연도_순번)
-- 개요 페이지: overview.py가 만든 필드 값을 현재 사업과 같은 PLAN_ID의 첫 레코드에 덮어씀
+  매칭 상태·점수·사유·DB 쪽 이름은 레코드의 '_match_*', '_db_*' 키에 저장 (CSV에는 안 나감,
+  matching_review.csv와 점검 리포트에서 사용)
+- 개요 페이지: overview.py가 만든 필드 값을 현재 사업 레코드에 덮어씀
 - 문서 끝: 부처명이 '미분류'인 사업을 사업명이 나오는 페이지의 『』로 재검색, 같은 PLAN_ID 중복 배정 경고
 - GovernmentStandardNormalizer(core.py)가 상속해 쓰는 믹스인. self.data / current_context /
   plan_id_mapping / matcher / _get_next_id / _current_plan_id 는 core.py에서 정의됨
@@ -11,7 +13,7 @@ import logging
 from typing import Any, Dict, List
 
 from . import overview
-from .matching import duplicate_plan_id_groups
+from .matching import MatchResult, STATUS_CONFIRMED, duplicate_plan_id_groups
 from .text_utils import clean_text, extract_bracket_text
 
 logger = logging.getLogger(__name__)
@@ -50,28 +52,29 @@ class ProjectContextMixin:
         """다단계 매칭 → (plan_id, score, reason) 또는 (None, 0, None)"""
         return self.matcher.find_best_match(year, biz_name, detail_biz_name, threshold)
 
+    def _find_match(self, year, biz_name, detail_biz_name, threshold=80) -> MatchResult:
+        """다단계 매칭 → MatchResult (상태·DB 쪽 이름 포함)"""
+        return self.matcher.find_match(year, biz_name, detail_biz_name, threshold)
+
     # ------------------------------------------------------------------
     # 사업 등록 / 개요
     # ------------------------------------------------------------------
     def _process_overview(self, full_text: str, tables: List[Dict], page_number: int, raw_data_id: int):
         """사업개요 처리 - TB_PLAN_DATA 업데이트 (개선 버전)"""
 
-        if not self.current_context.get('sub_project_id'):
+        sub_id = self.current_context.get('sub_project_id')
+        if not sub_id:
             return
-
-        #  PLAN_ID를 가져오되, 없으면 None (업데이트 불가)
-        plan_id = self._current_plan_id(None)
-        if not plan_id:
-            # 빈 문자열이나 TEMP_로 시작하면 진행 (나중에 매칭)
-            plan_id = ''
+        self.quality.overview_seen(sub_id)
 
         # 테이블에서 기본 정보 추출 (다양한 키워드 매칭) + 본문 패턴 추출
         table_fields = overview.collect_table_fields(tables)
         text_fields = overview.extract_text_fields(full_text)
 
-        # TB_PLAN_DATA 레코드 찾아서 업데이트
+        # 현재 사업의 TB_PLAN_DATA 레코드를 업데이트
+        # (PLAN_ID로 찾으면 같은 PLAN_ID가 여러 사업에 배정됐을 때 첫 사업만 덮어쓰게 되므로 내부 ID로 찾음)
         for plan_data in self.data['plan_data']:
-            if plan_data['PLAN_ID'] == plan_id:
+            if plan_data['_internal_id'] == sub_id:
                 updates = overview.build_overview_updates(table_fields, text_fields, full_text)
 
                 # 필수 필드 - NULL 방지
@@ -81,16 +84,13 @@ class ProjectContextMixin:
 
                 plan_data.update(updates)
 
-                # 디버그 로그 (처음 3개 사업만)
+                # 디버그 로그 (처음 3개 사업만): 개요에서 채운 칸과 비어 있는 칸
                 if plan_data['NUM'] <= 3:
-                    objective = text_fields['objective']
-                    content = text_fields['content']
-                    logger.debug(f"PLAN_ID {plan_id} overview 업데이트:")
-                    logger.debug(f"  - BIZ_TYPE: {'' if plan_data['BIZ_TYPE'] else ''}")
-                    logger.debug(f"  - LEAD_ORGAN_NM: {'' if plan_data['LEAD_ORGAN_NM'] else ''}")
-                    logger.debug(f"  - LAST_GOAL: {'' if plan_data['LAST_GOAL'] else ''} ({len(objective) if objective else 0}자)")
-                    logger.debug(f"  - BIZ_CONTENTS: {'' if plan_data['BIZ_CONTENTS'] else ''} ({len(content) if content else 0}자)")
-
+                    fields = ('BIZ_TYPE', 'LEAD_ORGAN_NM', 'MNG_ORGAN_NM', 'LAST_GOAL', 'BIZ_CONTENTS')
+                    filled = [f for f in fields if plan_data.get(f)]
+                    empty = [f for f in fields if not plan_data.get(f)]
+                    logger.debug(f"PLAN_ID {plan_data['PLAN_ID']} (p.{page_number}) overview 업데이트 - "
+                                 f"채움: {filled or '없음'}, 비어 있음: {empty or '없음'}")
                 break
 
     def _process_sub_project(self, text: str, tables: List[Dict]) -> bool:
@@ -108,7 +108,11 @@ class ProjectContextMixin:
         # 이미 등록된 내역사업인지 체크 (BIZ_NM + DETAIL_BIZ_NM 조합으로 정확히 매칭)
         # _process_overview가 BIZ_NM/DETAIL_BIZ_NM을 덮어쓰고 정리하므로,
         # JSON에서 읽은 원본 값(_src_biz/_src_detail)으로도 비교해 같은 사업이 중복 생성되지 않게 함
+        # 연도가 다른 문서(예: 2023년도·2024년도 시행계획)의 같은 이름 사업은 별개 레코드
+        doc_year = self.current_context['document_year']
         for plan_data in self.data['plan_data']:
+            if plan_data.get('YEAR') != doc_year:
+                continue
             # BIZ_NM과 DETAIL_BIZ_NM 둘 다 일치해야 재사용
             if ((plan_data.get('BIZ_NM') == biz_name and
                  plan_data.get('DETAIL_BIZ_NM') == detail_biz_name) or
@@ -124,13 +128,15 @@ class ProjectContextMixin:
         logger.info(f"[MATCH] 매칭 시도: YEAR={year}, BIZ_NM='{biz_name}', DETAIL_BIZ_NM='{detail_biz_name}'")
 
         # 스마트 매칭 수행 (원본 텍스트 그대로 사용)
-        existing_plan_id, match_score, match_reason = self._find_best_match(year, biz_name, detail_biz_name)
+        match = self._find_match(year, biz_name, detail_biz_name)
+        existing_plan_id = match.plan_id
 
         if existing_plan_id:
-            if match_score == 100:
-                logger.info(f"[OK] 완전 일치: {detail_biz_name} -> {existing_plan_id}")
+            if match.status == STATUS_CONFIRMED:
+                logger.info(f"[OK] 확정 ({match.reason}): {detail_biz_name} -> {existing_plan_id}")
             else:
-                logger.info(f"[PARTIAL] 부분 일치 ({match_score}점, {match_reason}): {detail_biz_name} -> {existing_plan_id}")
+                logger.info(f"[PARTIAL] 추정 ({match.score}점, {match.reason}): {detail_biz_name} -> {existing_plan_id} "
+                            f"(DB: '{match.db_biz}' / '{match.db_detail}') - 적재 보류, matching_review.csv 확인")
         else:
             logger.warning(f"[FAIL] 매칭 실패 - BIZ_NM: '{biz_name}', DETAIL_BIZ_NM: '{detail_biz_name}'")
 
@@ -152,8 +158,17 @@ class ProjectContextMixin:
         plan_data_record = overview.new_plan_record(
             sub_id, plan_id, self.current_context['document_year'],
             biz_name, detail_biz_name, extract_bracket_text(text))
+        # 매칭 결과 (내부용 '_' 키 - CSV에는 나가지 않음)
+        plan_data_record.update({
+            '_match_status': match.status,
+            '_match_score': match.score,
+            '_match_reason': match.reason or '',
+            '_db_biz': match.db_biz,
+            '_db_detail': match.db_detail,
+        })
 
         self.data['plan_data'].append(plan_data_record)
+        self.quality.project_registered(sub_id)
         self.current_context['sub_project_id'] = sub_id
         self.plan_id_mapping[sub_id] = plan_id  # 매핑 저장
 
@@ -166,9 +181,10 @@ class ProjectContextMixin:
         if page_sub_project:
             # 이미 등록된 내역사업인지 체크 (BIZ_NM = 내역사업명)
             existing_project = None
+            doc_year = self.current_context['document_year']
             for plan_data in self.data['plan_data']:
-                # BIZ_NM(내역사업명)으로 매칭
-                if plan_data['BIZ_NM'] == page_sub_project:
+                # BIZ_NM(내역사업명)으로 매칭 (같은 문서 연도의 사업만 - 다른 연도 사업으로 전환되지 않게)
+                if plan_data['BIZ_NM'] == page_sub_project and plan_data.get('YEAR') == doc_year:
                     existing_project = plan_data
                     break
 

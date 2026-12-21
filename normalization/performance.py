@@ -5,8 +5,9 @@
   / 학위배출·박사 → 인력양성. 값이 0, '-', 빈칸, 숫자 아님이면 레코드를 만들지 않음
 - 본문 정성 실적(extract_qualitative_achievements): '추진실적'/'주요성과' 뒤 문단에서
   '•', '-', 숫자 등으로 시작하는 줄을 1건씩 PERFORMANCE_TYPE='정성적실적'으로
+  (두 패턴이 같은 문단에 모두 맞을 수 있어 한 번 호출 안에서 같은 줄은 1번만, 처음 나온 순서대로)
 - 대표성과(extract_key_achievements): '① 대표성과' ~ 다음 ②/③ 사이를 '○' 단위로 나눠
-  10자 넘는 항목만 TB_PLAN_ACHIEVEMENTS(ACHIEVEMENT_ORDER = 순번)로
+  '○' 기호를 뗀 뒤 10자 넘는 항목만 TB_PLAN_ACHIEVEMENTS로 (ACHIEVEMENT_ORDER = 실제로 담긴 순번 1, 2, 3...)
 """
 import re
 from typing import Dict, Iterable, List, Tuple
@@ -84,6 +85,7 @@ def normalize_performance_rows(rows: List[List], plan_id: str, year: int) -> Lis
 def extract_qualitative_achievements(full_text: str, plan_id: str, year: int) -> List[Dict]:
     """정성적 성과 추출 (텍스트 기반)"""
     normalized = []
+    seen = set()  # 이미 담은 ORIGINAL_TEXT (두 패턴이 같은 문단을 모두 잡는 경우 중복 방지)
 
     # "추진실적", "주요성과" 섹션 찾기
     patterns = [
@@ -102,6 +104,10 @@ def extract_qualitative_achievements(full_text: str, plan_id: str, year: int) ->
                 for item in items:
                     # 불릿 포인트나 숫자로 시작하는 항목
                     if re.match(r'^[•\-\d).]\s*', item):
+                        original_text = item[:4000]
+                        if original_text in seen:
+                            continue
+                        seen.add(original_text)
                         normalized.append({
                             'PLAN_ID': plan_id,  #  매칭된 PLAN_ID 사용
                             'PERFORMANCE_YEAR': year,
@@ -109,7 +115,7 @@ def extract_qualitative_achievements(full_text: str, plan_id: str, year: int) ->
                             'CATEGORY': '추진실적',
                             'VALUE': None,
                             'UNIT': None,
-                            'ORIGINAL_TEXT': item[:4000]
+                            'ORIGINAL_TEXT': original_text
                         })
 
     return normalized
@@ -129,13 +135,14 @@ def extract_key_achievements(full_text: str, plan_id: str, year: int) -> List[Di
     # "○" 기호로 개별 성과 분리
     individual_achievements = re.split(r'\n○\s+', achievement_text)
 
-    for idx, achievement in enumerate(individual_achievements):
-        achievement = achievement.strip()
+    for achievement in individual_achievements:
+        # 첫 항목은 split 구분자 앞이라 '○ ' 접두가 남아 있으므로 제거
+        achievement = re.sub(r'^○\s*', '', achievement.strip())
         if achievement and len(achievement) > 10:  # 최소 길이 체크
             achievements.append({
                 'PLAN_ID': plan_id,
                 'ACHIEVEMENT_YEAR': year,
-                'ACHIEVEMENT_ORDER': idx + 1,
+                'ACHIEVEMENT_ORDER': len(achievements) + 1,  # 짧아서 건너뛴 항목은 순번에서 빠짐
                 'DESCRIPTION': achievement[:4000]  # VARCHAR2(4000) 제한
             })
 

@@ -8,6 +8,8 @@
   plan → 일정 표(schedule.py)/예산 표(budget.py). '① 대표성과'는 category와 무관하게 추출
 - 표·본문을 레코드로 바꾸는 규칙은 각 모듈의 순수 함수에 있고, 이 클래스는 문맥에서
   PLAN_ID·연도를 꺼내 넘기고 결과를 self.data에 쌓는 역할만 함
+- 처리 중 사건(건너뛴 페이지, 안 읽은 표, 0건 표 등)은 self.quality(quality.py)에 기록만 하고,
+  save_to_csv가 CSV 6종과 함께 matching_review.csv(review.py)·quality_*.csv를 씀
 """
 import json
 import logging
@@ -16,9 +18,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from . import budget, csv_writer, performance, schedule
-from .matching import PlanMatcher
+from . import budget, csv_writer, performance, review, schedule
+from .mapping import read_mapping
+from .matching import STATUS_CONFIRMED, STATUS_TENTATIVE, STATUS_UNMATCHED, PlanMatcher
 from .projects import ProjectContextMixin
+from .quality import SEV_CHECK, SEV_ERROR, SEV_INFO, QualityTracker
 from .text_utils import clean_text, normalize_for_matching, table_header_text
 
 logger = logging.getLogger(__name__)
@@ -57,7 +61,14 @@ class GovernmentStandardNormalizer(ProjectContextMixin):
     _group_by_plan_id = staticmethod(csv_writer.group_by_plan_id)
     _write_csv = staticmethod(csv_writer.write_csv)
 
-    def __init__(self, json_path: str, output_dir: str, db_manager=None):
+    def __init__(self, json_path: str, output_dir: str, db_manager=None, mapping_file=None):
+        """
+        Args:
+            json_path: 첫 JSON 경로 (파일명의 20XX가 기본 문서 연도, stem이 기본 문서 이름)
+            output_dir: CSV 출력 폴더
+            db_manager: 기존 TB_PLAN_DATA를 읽을 DB 연결 (None이면 매칭 없이 TEMP_)
+            mapping_file: 대응표 파일 (None이면 대응표 없음)
+        """
         self.json_path = Path(json_path)
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(exist_ok=True)
@@ -116,6 +127,18 @@ class GovernmentStandardNormalizer(ProjectContextMixin):
         self.matcher = PlanMatcher()
         if db_manager:
             self._load_existing_plan_data()
+
+        # 사람이 확인한 대응표 (가장 먼저 조회)
+        self.mapping_file = Path(mapping_file) if mapping_file else None
+        if self.mapping_file:
+            self.matcher.set_mapping(read_mapping(self.mapping_file))
+
+        # 점검 리포트 기록 (데이터 산출물에는 영향 없음)
+        self.quality = QualityTracker(self.json_path.stem)
+
+    def set_document(self, name: str) -> None:
+        """이제부터 정규화할 문서 이름 (점검 리포트의 DOCUMENT 값, 보통 JSON 파일명 stem)"""
+        self.quality.set_document(name)
 
     # ------------------------------------------------------------------
     # 문맥 헬퍼
@@ -210,9 +233,12 @@ class GovernmentStandardNormalizer(ProjectContextMixin):
         self._switch_or_register_project(page.get('sub_project'), page_full_text, page_tables)
 
         # sub_project_id가 여전히 없으면 경고 후 건너뛰기
-        if not self.current_context.get('sub_project_id'):
+        sub_id = self.current_context.get('sub_project_id')
+        if not sub_id:
             logger.debug(f" 페이지 {page_num}: sub_project_id 없음, 건너뜀")
+            self.quality.page_before_project(page_num)
             return
+        self.quality.page_seen(sub_id, page_num)
 
         # 원본 데이터 저장
         raw_data_id = self._save_raw_data(
@@ -224,15 +250,21 @@ class GovernmentStandardNormalizer(ProjectContextMixin):
 
         # ⭐ 대표성과는 모든 페이지에서 추출 (category와 무관)
         if '① 대표성과' in page_full_text:
-            self.data['achievements'].extend(self._extract_key_achievements(page_full_text, page_num))
+            achievements = self._extract_key_achievements(page_full_text, page_num)
+            self.data['achievements'].extend(achievements)
+            self.quality.add_rows(sub_id, 'achievement', len(achievements))
 
         # 카테고리별 처리
         if page_category == 'overview':
             # 사업개요 처리
             self._process_overview(page_full_text, page_tables, page_num, raw_data_id)
+            self._check_unread_tables(page_category, page_tables, page_num)
             return
 
         if page_category not in ('performance', 'plan'):
+            # 종류를 모르는 페이지의 표는 읽지 않음 (점검 리포트에만 기록)
+            read_tables = self._check_unread_tables(page_category, page_tables, page_num)
+            self.quality.page_unclassified(sub_id, page_num, page_category, read_tables)
             return
 
         if page_category == 'performance':
@@ -241,6 +273,7 @@ class GovernmentStandardNormalizer(ProjectContextMixin):
             if qualitative:
                 self.data['performances'].extend(qualitative)
                 self.validation_stats['normalized_records'] += len(qualitative)
+                self.quality.add_rows(sub_id, 'performance', len(qualitative))
 
         # 테이블 처리 (performance: 성과 또는 예산 / plan: 일정 또는 예산)
         for idx, table in enumerate(page_tables):
@@ -249,6 +282,17 @@ class GovernmentStandardNormalizer(ProjectContextMixin):
                 continue
             self._process_table(page_category, table, rows, page_num, idx)
             self.validation_stats['processed_tables'] += 1
+
+    def _check_unread_tables(self, page_category: Optional[str], page_tables: List[Dict], page_num: int) -> int:
+        """읽지 않는 페이지(개요·종류 없음)의 표 점검 - 다른 종류로 보이면 TABLE_UNREAD. 내용 있는 표 수 반환"""
+        count = 0
+        for idx, table in enumerate(page_tables):
+            rows = table.get('data', [])
+            if rows:
+                count += 1
+                self.quality.table_checked(self.current_context['sub_project_id'], page_num, idx,
+                                           page_category, rows[0], None, 0)
+        return count
 
     def _process_table(self, page_category: str, table: Dict, rows: List[List], page_num: int, idx: int) -> None:
         """표 1개를 종류별로 정규화해 self.data에 추가"""
@@ -262,22 +306,31 @@ class GovernmentStandardNormalizer(ProjectContextMixin):
             # performance 페이지는 종류에 따라 원본 data_type이 다름 (예산이면 'plan')
             table_raw_id = self._save_raw_data('plan' if kind == 'budget' else 'performance', table, page_num, idx)
 
+        produced = 0
         if kind == 'schedule':
             # 일정 테이블
             for period, task, detail in schedule.iter_schedule_rows(rows):
                 normalized = self._normalize_schedule_data(period, task, detail, table_raw_id)
                 self.data['schedules'].extend(normalized)
                 self.validation_stats['normalized_records'] += len(normalized)
+                produced += len(normalized)
         elif kind == 'budget':
             # 예산 테이블
             normalized = self._normalize_budget_data(rows, table_raw_id)
             self.data['budgets'].extend(normalized)
             self.validation_stats['normalized_records'] += len(normalized)
+            produced = len(normalized)
         elif kind == 'performance':
             # 성과 테이블
             normalized = self._normalize_performance_table(rows, table_raw_id)
             self.data['performances'].extend(normalized)
             self.validation_stats['normalized_records'] += len(normalized)
+            produced = len(normalized)
+
+        sub_id = self.current_context['sub_project_id']
+        if kind:
+            self.quality.add_rows(sub_id, kind, produced)
+        self.quality.table_checked(sub_id, page_num, idx, page_category, rows[0], kind, produced)
 
     def normalize(self, json_data: Dict) -> bool:
         """JSON 데이터 정규화 (전체 처리)"""
@@ -293,8 +346,19 @@ class GovernmentStandardNormalizer(ProjectContextMixin):
             else:
                 logger.info(f"[YEAR] 파일명에서 연도 사용: {self.current_context['document_year']}년")
 
+            doc_year = self.current_context['document_year']
+            if not isinstance(doc_year, int) or doc_year < 2000:
+                # 동작은 그대로(실적 연도 = 문서 연도 - 1) 두고 알리기만 함
+                logger.error(f"❌ 문서 연도를 알 수 없음({doc_year}) - 연도 칸이 잘못 기록됩니다. "
+                             f"파일명에 20XX 연도를 넣거나 JSON metadata.document_year를 확인하세요")
+                self.quality.no_year(doc_year)
+
             self.current_context['performance_year'] = self.current_context['document_year'] - 1
             self.current_context['plan_year'] = self.current_context['document_year']
+
+            # 문서 1개 = normalize 1회: 앞 문서의 "현재 사업"을 이어받지 않음
+            # (안 그러면 이 문서의 표지·목차 페이지가 앞 문서 마지막 사업에 붙음). 등록된 사업·카운터는 유지
+            self.current_context['sub_project_id'] = None
 
             # 페이지별 처리
             pages_data = json_data.get('pages', [])
@@ -308,6 +372,7 @@ class GovernmentStandardNormalizer(ProjectContextMixin):
                 except Exception as e:
                     # 한 페이지 오류로 문서 전체 처리가 중단되지 않도록 해당 페이지만 건너뜀
                     self.validation_stats['errors'].append((page_num, str(e)))
+                    self.quality.page_error(self.current_context.get('sub_project_id'), page_num, str(e))
                     logger.error(f"[PAGE ERROR] 페이지 {page_num} 처리 중 오류 - 이 페이지만 건너뜀: {e}", exc_info=True)
 
             self._fill_unclassified_nation_organ(pages_data)
@@ -329,11 +394,25 @@ class GovernmentStandardNormalizer(ProjectContextMixin):
     # 저장 / 통계
     # ------------------------------------------------------------------
     def save_to_csv(self):
-        """CSV 저장 - TB_PLAN_DATA 기반 스키마"""
+        """CSV 저장 - TB_PLAN_DATA 기반 스키마 + 매칭 검토 파일 + 점검 리포트"""
         #  TB_PLAN_DATA 집계 필드 계산 (하위 테이블 → TB_PLAN_DATA)
         self._aggregate_plan_data_fields()
         csv_writer.write_all_csv(self.output_dir, self.data)
+        review.write_review(self.output_dir, self.data['plan_data'])
+        # DB 목록 없이 돌리면 모든 사업이 미매칭이므로 사업별 MATCH_NONE은 매칭을 시도했을 때만 기록
+        self.quality.write(self.output_dir, self.data['plan_data'],
+                           matching_enabled=bool(self.matcher.existing_plan_data))
+
+    def match_summary(self):
+        """확정/추정/미매칭 건수와 적재 보류 사업 수 {'확정', '추정', '미매칭', 'held'}"""
+        return review.match_counts(self.data['plan_data'])
 
     def print_statistics(self):
         """통계 출력"""
         csv_writer.print_statistics(self.data, self.validation_stats)
+        counts = self.match_summary()
+        severity = self.quality.severity_counts()
+        print(f"매칭: 확정 {counts[STATUS_CONFIRMED]}건 / 추정 {counts[STATUS_TENTATIVE]}건 / "
+              f"미매칭 {counts[STATUS_UNMATCHED]}건 → {review.REVIEW_FILE}")
+        print(f"점검: 오류 {severity[SEV_ERROR]}건 / 확인 {severity[SEV_CHECK]}건 / "
+              f"참고 {severity[SEV_INFO]}건 → quality_issues.csv")

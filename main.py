@@ -9,6 +9,8 @@ PDF → JSON → 정규화 → Oracle DB 적재 파이프라인
     python main.py --skip-db          # DB 적재 건너뛰기 (CSV만 생성)
     python main.py --workers 4        # PDF 페이지를 4개 프로세스로 병렬 추출
     python main.py --replace          # 이미 적재된 사업의 하위 데이터를 지우고 다시 적재
+    python main.py --include-tentative  # 추정 매칭 사업도 적재 (기본은 보류)
+    python main.py --mapping 파일.csv  # 다른 대응표 사용 (기본 plan_id_mapping.csv)
 """
 
 import sys
@@ -35,8 +37,11 @@ from config import (
     NORMALIZED_OUTPUT_GOVERNMENT_DIR,
     ORACLE_CONFIG_READ,
     ORACLE_CONFIG_WRITE,
+    PLAN_ID_MAPPING_FILE,
     missing_db_settings,
 )
+from normalization.matching import STATUS_CONFIRMED, STATUS_TENTATIVE, STATUS_UNMATCHED
+from normalization.quality import SEV_CHECK, SEV_ERROR
 
 # DB 모듈 (선택적 - oracledb 드라이버가 없으면 CSV만 생성)
 try:
@@ -53,15 +58,20 @@ logger = logging.getLogger(__name__)
 class PDFtoDBPipeline:
     """PDF → DB 파이프라인"""
 
-    def __init__(self, skip_db: bool = False, workers: int = 1, replace: bool = False):
+    def __init__(self, skip_db: bool = False, workers: int = 1, replace: bool = False,
+                 include_tentative: bool = False, mapping_file=PLAN_ID_MAPPING_FILE):
         """
         Args:
             skip_db: DB 적재 건너뛰기
             workers: PDF → JSON 페이지 병렬 처리 프로세스 수
             replace: 이미 적재된 사업의 하위 데이터를 지우고 다시 적재
+            include_tentative: 추정 매칭 사업도 적재 (기본: 보류)
+            mapping_file: 대응표 파일 (기본: config.PLAN_ID_MAPPING_FILE)
         """
         self.workers = max(1, workers)
         self.replace = replace
+        self.include_tentative = include_tentative
+        self.mapping_file = mapping_file
         self.skip_db = skip_db or not self._db_ready(skip_db)
 
         # 디렉토리 설정
@@ -90,7 +100,10 @@ class PDFtoDBPipeline:
             'unmatched': 0,
             'db_records': 0,
             'db_skipped': 0,
+            'db_held': 0,
             'db_failed_rows': 0,
+            'match_counts': None,       # 정규화 매칭 상태 {'확정', '추정', '미매칭', 'held'}
+            'quality_counts': None,     # 점검 리포트 심각도별 건수
         }
 
     @staticmethod
@@ -176,6 +189,7 @@ class PDFtoDBPipeline:
                 self.json_files,
                 self.normalized_dir,
                 db_config=None if self.skip_db else ORACLE_CONFIG_READ,
+                mapping_file=self.mapping_file,
             )
         except Exception as e:
             logger.error(f"❌ 정규화 실패: {e}", exc_info=True)
@@ -185,6 +199,9 @@ class PDFtoDBPipeline:
         for records in normalizer.data.values():
             if isinstance(records, list):
                 self.stats['total_records'] += len(records)
+
+        self.stats['match_counts'] = normalizer.match_summary()
+        self.stats['quality_counts'] = normalizer.quality.severity_counts()
 
         normalizer.print_statistics()
         logger.info("✅ 정규화 완료")
@@ -208,29 +225,32 @@ class PDFtoDBPipeline:
                 db_config_write=ORACLE_CONFIG_WRITE,
                 csv_dir=str(self.normalized_dir),
                 replace=self.replace,
+                include_tentative=self.include_tentative,
             )
             loader.connect()
 
             logger.info("\n📋 적재 흐름:")
             logger.info("   1️⃣ BICS.TB_PLAN_DATA 중 BICS_DEV에 없는 사업 복사 (FK용)")
-            logger.info("   2️⃣ 정규화 단계에서 매칭된 PLAN_ID 확인 (TEMP_는 제외)")
+            logger.info("   2️⃣ 정규화 단계에서 매칭된 PLAN_ID 확인 (TEMP_ 제외, 추정 매칭은 보류)")
             logger.info("   3️⃣ 하위 테이블 적재 → BICS_DEV")
 
             loader.load_with_matching()
 
             # 통계
             stats = loader.load_stats
-            skipped = stats['skipped_unmatched'] + stats['skipped_existing'] + stats['skipped_invalid']
+            skipped = (stats['skipped_unmatched'] + stats['skipped_tentative'] + stats['skipped_existing']
+                       + stats['skipped_invalid'])
             logger.info(f"\n✅ 적재 완료: {stats['total_records']:,}건")
-            logger.info(f"   - 매칭 성공: {stats['matched']}건")
-            logger.info(f"   - 매칭 실패: {stats['unmatched']}건")
-            logger.info(f"   - 건너뜀: {skipped}건 / 실패: {stats['failed']}건")
+            logger.info(f"   - PLAN_ID 있음: {stats['matched']}건")
+            logger.info(f"   - 매칭 실패(TEMP_): {stats['unmatched']}건")
+            logger.info(f"   - 건너뜀: {skipped}건 (추정 매칭 보류 {stats['skipped_tentative']}건) / 실패: {stats['failed']}건")
 
             self.stats['db_loaded'] = True
             self.stats['matched'] = stats['matched']
             self.stats['unmatched'] = stats['unmatched']
             self.stats['db_records'] = stats['total_records']
             self.stats['db_skipped'] = skipped
+            self.stats['db_held'] = stats['skipped_tentative']
             self.stats['db_failed_rows'] = stats['failed']
 
             return True
@@ -296,8 +316,8 @@ class PDFtoDBPipeline:
         elapsed = (datetime.now() - self.stats['start_time']).total_seconds()
 
         if self.stats['db_loaded']:
-            db_status = (f"✅ 적재 {self.stats['db_records']:,}건 / 건너뜀 {self.stats['db_skipped']:,}건 / "
-                         f"실패 {self.stats['db_failed_rows']:,}건")
+            db_status = (f"✅ 적재 {self.stats['db_records']:,}건 / 건너뜀 {self.stats['db_skipped']:,}건 "
+                         f"(추정 매칭 보류 {self.stats['db_held']:,}건) / 실패 {self.stats['db_failed_rows']:,}건")
         elif self.stats['db_failed']:
             db_status = "❌ 실패"
         else:
@@ -309,10 +329,32 @@ class PDFtoDBPipeline:
         logger.info(f"PDF 처리: {self.stats['processed']}/{len(pdf_list)} 성공")
         logger.info(f"총 레코드: {self.stats['total_records']:,}건")
         logger.info(f"DB 적재: {db_status}")
+        for line in self._review_summary_lines():
+            logger.info(line)
         logger.info(f"소요 시간: {elapsed:.1f}초")
         logger.info("=" * 80 + "\n")
 
         return db_ok
+
+    def _review_summary_lines(self) -> List[str]:
+        """끝 요약에 붙일 매칭 상태·점검 리포트 안내"""
+        lines = []
+        counts = self.stats['match_counts']
+        if counts:
+            lines.append(f"PLAN_ID 매칭: 확정 {counts[STATUS_CONFIRMED]}건 / 추정 {counts[STATUS_TENTATIVE]}건 / "
+                         f"미매칭 {counts[STATUS_UNMATCHED]}건")
+            if counts[STATUS_TENTATIVE]:
+                if self.include_tentative:
+                    lines.append(f"   ⚠️ 추정 {counts[STATUS_TENTATIVE]}건도 적재 대상 (--include-tentative)")
+                else:
+                    lines.append(f"   ⏸️ 추정 {counts[STATUS_TENTATIVE]}건은 적재 보류 → matching_review.csv 확인 "
+                                 f"(맞으면 대응표에 추가: python -m normalization.mapping confirm ...)")
+        severity = self.stats['quality_counts']
+        if severity is not None:
+            need = severity[SEV_ERROR] + severity[SEV_CHECK]
+            lines.append(f"점검 필요 {need}건 (오류 {severity[SEV_ERROR]}, 확인 {severity[SEV_CHECK]}) → "
+                         f"{self.normalized_dir / 'quality_issues.csv'}")
+        return lines
 
 
 def main():
@@ -327,7 +369,11 @@ def main():
   python main.py --skip-db          # DB 적재 건너뛰기 (CSV만 생성)
   python main.py --workers 4        # PDF 페이지를 4개 프로세스로 병렬 추출 (큰 PDF에서 빠름)
   python main.py --replace          # 이미 적재된 사업의 하위 데이터를 지우고 다시 적재
+  python main.py --include-tentative  # 추정 매칭(한쪽 이름만 맞음/유사도) 사업도 적재
+  python main.py --mapping my_map.csv # 다른 대응표 파일 사용
 
+결과 확인: normalized_output_government/ 의 matching_review.csv(매칭 상태·적재 여부),
+          quality_issues.csv(점검 필요 항목), quality_summary.csv(사업별 요약)
 DB 접속 정보는 환경변수(.env)로 설정합니다: .env.example을 복사해 .env를 만드세요.
         """
     )
@@ -358,6 +404,19 @@ DB 접속 정보는 환경변수(.env)로 설정합니다: .env.example을 복�
         help='이미 적재된 사업(PLAN_ID)의 하위 데이터를 지우고 다시 적재 (기본: 건너뜀)'
     )
 
+    parser.add_argument(
+        '--include-tentative',
+        action='store_true',
+        help='추정 매칭 사업도 적재 (기본: 보류하고 matching_review.csv에 표시)'
+    )
+
+    parser.add_argument(
+        '--mapping',
+        default=str(PLAN_ID_MAPPING_FILE),
+        metavar='파일',
+        help=f'PLAN_ID 대응표 CSV (기본: {PLAN_ID_MAPPING_FILE.name}, 환경변수 PLAN_ID_MAPPING_FILE)'
+    )
+
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -366,7 +425,8 @@ DB 접속 정보는 환경변수(.env)로 설정합니다: .env.example을 복�
     )
 
     # 파이프라인 실행
-    pipeline = PDFtoDBPipeline(skip_db=args.skip_db, workers=args.workers, replace=args.replace)
+    pipeline = PDFtoDBPipeline(skip_db=args.skip_db, workers=args.workers, replace=args.replace,
+                               include_tentative=args.include_tentative, mapping_file=args.mapping)
     success = pipeline.run(args.pdf_files)
 
     if success:

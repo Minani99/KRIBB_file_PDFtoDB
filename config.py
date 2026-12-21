@@ -31,6 +31,11 @@ except ImportError:
     pass
 
 
+# ==================== PLAN_ID 대응표 ====================
+# 사람이 확인한 "PDF 사업명 ↔ PLAN_ID" 짝 (매칭에서 가장 먼저 조회). 환경변수로 다른 파일 지정 가능
+PLAN_ID_MAPPING_FILE = Path(os.getenv("PLAN_ID_MAPPING_FILE") or PROJECT_ROOT / "plan_id_mapping.csv")
+
+
 # ==================== Oracle 데이터베이스 설정 ====================
 def _env(name: str, default: str = "") -> str:
     """환경변수 값 (비어 있으면 기본값)"""

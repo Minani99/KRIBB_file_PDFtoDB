@@ -108,9 +108,9 @@ class FakeConnection:
         self.db.rollbacks += 1
 
 
-def make_loader(tmp_path, write_db: FakeDB, read_db: FakeDB = None, replace=False):
+def make_loader(tmp_path, write_db: FakeDB, read_db: FakeDB = None, replace=False, include_tentative=False):
     loader = OracleDirectLoader({'user': 'r', 'host': 'h'}, {'user': 'w', 'host': 'h'},
-                                str(tmp_path), replace=replace)
+                                str(tmp_path), replace=replace, include_tentative=include_tentative)
     loader.db_manager_write = SimpleNamespace(connection=FakeConnection(write_db), close=lambda: None)
     loader.db_manager_read = SimpleNamespace(connection=FakeConnection(read_db or FakeDB()), close=lambda: None)
     return loader
@@ -272,3 +272,121 @@ def test_copy_plan_data_only_missing_ids(tmp_path):
     assert write_db.commits == 1
     # 읽기 DB에는 SELECT만
     assert all(m == 'execute' and sql.startswith('SELECT') for m, sql, _ in read_db.log)
+
+
+# ----------------------------------------------------------------------
+# 추정 매칭 보류 (matching_review.csv)
+# ----------------------------------------------------------------------
+REVIEW_HEADER = ['YEAR', 'BIZ_NM', 'DETAIL_BIZ_NM', 'PLAN_ID', 'NOTE', 'MATCH_STATUS', 'MATCH_SCORE',
+                 'MATCH_REASON', 'DB_BIZ_NM', 'DB_DETAIL_BIZ_NM', 'LOAD']
+
+
+def _review_row(plan_id, status, load):
+    return ['2024', 'b', 'd', plan_id, '', status, '95', '', '', '', load]
+
+
+def _write_load_inputs(tmp_path, with_review=True):
+    """P1 확정(적재), P2 추정(보류), P3 확정이지만 추정과 섞임(보류), TEMP 미매칭"""
+    _write_csv(tmp_path / "TB_PLAN_DATA.csv", ['PLAN_ID', 'YEAR', 'BIZ_NM', 'DETAIL_BIZ_NM'],
+               [['P1', '2024', 'a', 'b'], ['P2', '2024', 'c', 'd'], ['P3', '2024', 'e', 'f'],
+                ['P3', '2024', 'g', 'h'], ['TEMP_2024_0005', '2024', 'i', 'j']])
+    _write_csv(tmp_path / "TB_PLAN_BUDGET.csv", list(budget_row('x').keys()),
+               [list(budget_row(p).values()) for p in ('P1', 'P2', 'P2', 'P3', 'TEMP_2024_0005')])
+    if with_review:
+        _write_csv(tmp_path / "matching_review.csv", REVIEW_HEADER, [
+            _review_row('P2', '추정', '보류(추정 매칭)'),
+            _review_row('P3', '추정', '보류(추정 매칭)'),
+            _review_row('P3', '확정', '보류(같은 PLAN_ID에 추정 매칭 섞임)'),
+            _review_row('TEMP_2024_0005', '미매칭', '제외(미매칭)'),
+            _review_row('P1', '확정', '적재'),
+        ])
+
+
+def test_tentative_plan_ids_are_held_by_default(tmp_path):
+    _write_load_inputs(tmp_path)
+    write_db = FakeDB()
+    loader = make_loader(tmp_path, write_db)
+    loader.load_with_matching()
+    stats = loader.load_stats
+    assert loader.held_plan_ids == {'P2', 'P3'}
+    assert [r[1].strip() for r in write_db.inserted['TB_PLAN_BUDGET']] == ['P1']
+    assert stats['skipped_tentative'] == 3
+    assert stats['details_by_table']['TB_PLAN_BUDGET']['skipped_tentative'] == 3
+    assert stats['skipped_unmatched'] == 1
+    assert stats['total_records'] == 1
+
+
+def test_include_tentative_loads_everything_matched(tmp_path):
+    _write_load_inputs(tmp_path)
+    write_db = FakeDB()
+    loader = make_loader(tmp_path, write_db, include_tentative=True)
+    loader.load_with_matching()
+    assert loader.held_plan_ids == set()
+    assert [r[1].strip() for r in write_db.inserted['TB_PLAN_BUDGET']] == ['P1', 'P2', 'P2', 'P3']
+    assert loader.load_stats['skipped_tentative'] == 0
+
+
+def test_missing_review_file_loads_all_with_warning(tmp_path, caplog):
+    _write_load_inputs(tmp_path, with_review=False)
+    write_db = FakeDB()
+    loader = make_loader(tmp_path, write_db)
+    with caplog.at_level(logging.WARNING):
+        loader.load_with_matching()
+    assert [r[1].strip() for r in write_db.inserted['TB_PLAN_BUDGET']] == ['P1', 'P2', 'P2', 'P3']
+    assert sum('matching_review.csv 없음' in r.getMessage() for r in caplog.records) == 1
+
+
+def test_copy_plan_data_excludes_held_plan_ids(tmp_path):
+    _write_load_inputs(tmp_path)
+    write_db = FakeDB()
+    read_db = FakeDB(plan_data_columns=('PLAN_ID', 'YEAR'),
+                     plan_data_rows=[(p.ljust(30), 2024) for p in ('P1', 'P2', 'P3', 'P4')])
+    loader = make_loader(tmp_path, write_db, read_db)
+    loader.load_with_matching()
+    copies = [rows for m, sql, rows in write_db.log
+              if m == 'executemany' and sql.startswith('INSERT INTO TB_PLAN_DATA')]
+    assert copies == [[('P1'.ljust(30), 2024), ('P4'.ljust(30), 2024)]]
+
+    # include_tentative면 복사도 예전처럼
+    write_db = FakeDB()
+    loader = make_loader(tmp_path, write_db, read_db, include_tentative=True)
+    loader.load_with_matching()
+    copies = [rows for m, sql, rows in write_db.log
+              if m == 'executemany' and sql.startswith('INSERT INTO TB_PLAN_DATA')]
+    assert [r[0].strip() for r in copies[0]] == ['P1', 'P2', 'P3', 'P4']
+
+
+def test_review_file_saved_as_cp949_keeps_hold(tmp_path):
+    # 엑셀로 열어 저장(cp949)한 검토 파일도 읽혀서 보류가 유지돼야 함
+    _write_load_inputs(tmp_path)
+    path = tmp_path / "matching_review.csv"
+    path.write_bytes(path.read_bytes().decode('utf-8-sig').encode('cp949'))
+    write_db = FakeDB()
+    loader = make_loader(tmp_path, write_db)
+    loader.load_with_matching()
+    assert loader.held_plan_ids == {'P2', 'P3'}
+    assert [r[1].strip() for r in write_db.inserted['TB_PLAN_BUDGET']] == ['P1']
+
+
+def test_broken_review_file_stops_before_any_write(tmp_path):
+    from load_oracle_direct import ReviewFileError
+    _write_load_inputs(tmp_path)
+    _write_csv(tmp_path / "matching_review.csv", ['연도', '사업'], [['2024', 'x']])   # PLAN_ID/LOAD 컬럼 없음
+    write_db = FakeDB()
+    read_db = FakeDB(plan_data_rows=[('P1'.ljust(30), 2024)])
+    loader = make_loader(tmp_path, write_db, read_db)
+    with pytest.raises(ReviewFileError, match='--include-tentative'):
+        loader.load_with_matching()
+    # INSERT·복사·SELECT 어느 것도 일어나지 않음
+    assert write_db.log == [] and read_db.log == [] and write_db.inserted == {}
+
+    # 디코딩할 수 없는 파일도 마찬가지
+    (tmp_path / "matching_review.csv").write_bytes(b'\xff\xfe\x00\x81\xff')
+    with pytest.raises(ReviewFileError):
+        make_loader(tmp_path, write_db, read_db).load_with_matching()
+    assert write_db.log == []
+
+    # include_tentative면 파일을 읽지 않으므로 적재 진행
+    loader = make_loader(tmp_path, write_db, read_db, include_tentative=True)
+    loader.load_with_matching()
+    assert len(write_db.inserted['TB_PLAN_BUDGET']) == 4

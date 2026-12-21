@@ -1,5 +1,8 @@
-"""PLAN_ID 매칭(_find_best_match) 테스트"""
+"""PLAN_ID 매칭(_find_best_match / find_match) 테스트"""
 import pytest
+
+from normalization.matching import (STATUS_CONFIRMED, STATUS_TENTATIVE, STATUS_UNMATCHED, MatchResult,
+                                    match_status)
 
 DB = {
     (2024, '바이오의료기술개발', '뇌과학 원천기술'): 'P1',
@@ -93,3 +96,56 @@ def test_index_rebuilt_after_external_change(make_normalizer):
     n.existing_plan_data[(2024, 'Z사업', 'W내역')] = 'NEW3'
     n._build_match_index()
     assert n._find_best_match(2024, 'Z사업', 'W내역') == ('NEW3', 100, '완전일치')
+
+
+# ----------------------------------------------------------------------
+# 매칭 상태 (확정 / 추정 / 미매칭)
+# ----------------------------------------------------------------------
+@pytest.mark.parametrize('biz, detail, reason, status, db_names', [
+    ('바이오의료기술개발', '뇌과학 원천기술', '완전일치', STATUS_CONFIRMED, ('바이오의료기술개발', '뇌과학 원천기술')),
+    ('신약개발 R&D', '임상지원', '정규화일치', STATUS_CONFIRMED, ('신약 개발(R&D)', '임상 지원')),
+    ('임상 지원', '신약 개발(R&D)', '교차일치', STATUS_CONFIRMED, ('신약 개발(R&D)', '임상 지원')),
+    ('다른 세부사업', '공통 내역', 'DETAIL일치', STATUS_TENTATIVE, ('A사업', '공통내역')),
+    ('줄기세포 재생', '', 'BIZ일치', STATUS_TENTATIVE, ('줄기세포재생', '세포치료제 실용화 연구')),
+    ('줄기세포재생', '세포치료제 실용화 연구사업', '유사도', STATUS_TENTATIVE, ('줄기세포재생', '세포치료제 실용화 연구')),
+    ('전혀 관계없는 이름', '무관한 과제', None, STATUS_UNMATCHED, ('', '')),
+])
+def test_match_status_by_reason(normalizer, biz, detail, reason, status, db_names):
+    result = normalizer.matcher.find_match(2024, biz, detail)
+    assert isinstance(result, MatchResult)
+    assert (result.reason or '').startswith(reason or '') and (result.reason is None) == (reason is None)
+    assert result.status == status
+    assert (result.db_biz, result.db_detail) == db_names
+    # find_best_match는 같은 결과를 예전 튜플로
+    assert normalizer._find_best_match(2024, biz, detail) == result.as_tuple()
+
+
+def test_detail_high_similarity_is_tentative(make_normalizer):
+    n = make_normalizer(2024)
+    n.existing_plan_data = {(2024, '완전히 다른 세부사업 이름', '유전체 정밀의료 플랫폼 구축'): 'P9'}
+    result = n.matcher.find_match(2024, '관계없음', '유전체 정밀의료 플랫폼 구축사업')
+    assert result.reason.startswith('DETAIL고유사도')
+    assert result.status == STATUS_TENTATIVE
+    assert result.db_detail == '유전체 정밀의료 플랫폼 구축'
+
+
+def test_match_status_function():
+    assert match_status(None, '완전일치') == STATUS_UNMATCHED   # DB의 PLAN_ID가 비어 있던 경우
+    assert match_status('P1', '대응표') == STATUS_CONFIRMED
+    assert match_status('P1', 'DETAIL고유사도(95)') == STATUS_TENTATIVE
+
+
+def test_find_best_match_tuple_unchanged_without_mapping(normalizer):
+    # 대응표가 없을 때 예전 반환값 그대로 (튜플 형식·값)
+    assert normalizer._find_best_match(2024, '바이오의료기술개발', '뇌과학 원천기술') == ('P1', 100, '완전일치')
+    assert normalizer._find_best_match(2024, '전혀 관계없는 이름', '무관한 과제') == (None, 0, None)
+    assert normalizer._find_best_match(2024, None, None) == (None, 0, None)
+
+
+def test_sub_project_record_stores_match_fields(normalizer):
+    tables = [{'data': [['세부사업명', '다른 세부사업'], ['내역사업명', '공통 내역']]}]
+    assert normalizer._process_sub_project('', tables)
+    record = normalizer.data['plan_data'][0]
+    assert record['PLAN_ID'] == 'P3'
+    assert (record['_match_status'], record['_match_score'], record['_match_reason']) == (STATUS_TENTATIVE, 95, 'DETAIL일치')
+    assert (record['_db_biz'], record['_db_detail']) == ('A사업', '공통내역')

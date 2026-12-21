@@ -82,3 +82,42 @@ def test_duplicate_plan_id_warning(make_normalizer, caplog):
         assert n.normalize(json_data) is True
     assert [p['PLAN_ID'] for p in n.data['plan_data']] == ['PLAN_X', 'PLAN_X']
     assert any('PLAN_X' in r.getMessage() and '2건' in r.getMessage() for r in caplog.records)
+
+
+def test_overview_updates_current_project_when_plan_id_shared(make_normalizer):
+    # 같은 PLAN_ID가 두 사업에 배정돼도 개요 값은 각자(현재 사업) 레코드에 들어가야 함
+    n = make_normalizer(2024)
+    n.existing_plan_data = {(2024, '바이오', '공통내역'): 'PLAN_X'}
+    first = _overview_page(1, '바이오', '공통내역')
+    second = _overview_page(2, '다른세부', '공통 내역')   # DETAIL일치로 같은 PLAN_X
+    first['tables'][0]['data'][2] = ['사업성격', '연구개발']
+    second['tables'][0]['data'][2] = ['사업성격', '인프라구축']
+    second['full_text'] = second['full_text'].replace('보건복지부', '과학기술정보통신부')
+    assert n.normalize({'metadata': {'document_year': 2024}, 'pages': [first, second]}) is True
+    records = n.data['plan_data']
+    assert [r['PLAN_ID'] for r in records] == ['PLAN_X', 'PLAN_X']
+    assert [r['BIZ_TYPE'] for r in records] == ['연구개발', '인프라구축']
+    assert [r['NATION_ORGAN_NM'] for r in records] == ['보건복지부', '과학기술정보통신부']
+
+
+def test_same_project_name_in_documents_of_different_years_is_separate(make_normalizer):
+    # 2023년도·2024년도 시행계획에 같은 이름 사업 → 연도별 별개 레코드 (예전에는 앞 연도 사업으로 합쳐짐)
+    n = make_normalizer(2023)
+    assert n.normalize({'metadata': {'document_year': 2023}, 'pages': [
+        _overview_page(1, '바이오', '사업 A'), _plan_page(2, "'23.1월~3월")]})
+    assert n.normalize({'metadata': {'document_year': 2024}, 'pages': [
+        _overview_page(1, '바이오', '사업 A'), _plan_page(2, "'24.4월~6월")]})
+    records = n.data['plan_data']
+    assert [(r['YEAR'], r['PLAN_ID']) for r in records] == [(2023, 'TEMP_2023_0001'), (2024, 'TEMP_2024_0002')]
+    assert [(s['PLAN_ID'], s['QUARTER']) for s in n.data['schedules']] == [
+        ('TEMP_2023_0001', '1월~3월'), ('TEMP_2024_0002', '4월~6월')]
+
+
+def test_same_project_name_in_two_documents_of_same_year_is_reused(make_normalizer):
+    # 같은 연도 문서끼리는 지금처럼 같은 사업으로 이어짐
+    n = make_normalizer(2024)
+    assert n.normalize({'metadata': {'document_year': 2024}, 'pages': [_overview_page(1, '바이오', '사업 A')]})
+    assert n.normalize({'metadata': {'document_year': 2024}, 'pages': [
+        _overview_page(1, '바이오', '사업 A'), _plan_page(2, "'24.4월~6월")]})
+    assert len(n.data['plan_data']) == 1
+    assert [s['PLAN_ID'] for s in n.data['schedules']] == ['TEMP_2024_0001']

@@ -30,8 +30,11 @@ from extract_pdf_to_json import extract_pdf_to_json
 from normalize_government_standard import normalize_json_files
 from config import (
     INPUT_DIR, OUTPUT_DIR, NORMALIZED_OUTPUT_GOVERNMENT_DIR,
-    ORACLE_CONFIG_READ, ORACLE_CONFIG_WRITE, missing_db_settings,
+    ORACLE_CONFIG_READ, ORACLE_CONFIG_WRITE, PLAN_ID_MAPPING_FILE, missing_db_settings,
 )
+from normalization.matching import STATUS_CONFIRMED, STATUS_TENTATIVE, STATUS_UNMATCHED
+from normalization.quality import ISSUES_FILE, SEV_CHECK, SEV_ERROR, SEV_INFO
+from normalization.review import REVIEW_FILE
 
 # DB 모듈 (선택적)
 try:
@@ -145,6 +148,7 @@ def normalize_all_jsons(json_files, progress_callback=None, use_db=False):
             SERVER_NORMALIZED_DIR,
             db_config=ORACLE_CONFIG_READ if use_db else None,
             progress=progress_callback,
+            mapping_file=PLAN_ID_MAPPING_FILE,
         )
 
         errors = normalizer.validation_stats['errors']
@@ -157,7 +161,9 @@ def normalize_all_jsons(json_files, progress_callback=None, use_db=False):
             'budgets': len(normalizer.data['budgets']),
             'schedules': len(normalizer.data['schedules']),
             'performances': len(normalizer.data['performances']),
-            'achievements': len(normalizer.data['achievements'])
+            'achievements': len(normalizer.data['achievements']),
+            'match_counts': normalizer.match_summary(),
+            'quality_counts': dict(normalizer.quality.severity_counts()),
         }
 
         return stats
@@ -169,7 +175,7 @@ def normalize_all_jsons(json_files, progress_callback=None, use_db=False):
         return None
 
 
-def load_to_oracle(progress_callback=None, replace=False):
+def load_to_oracle(progress_callback=None, replace=False, include_tentative=False):
     """Oracle DB 적재 (CSV → DB)"""
     if not DB_AVAILABLE:
         st.error("❌ DB 기능이 비활성 상태입니다.")
@@ -189,6 +195,7 @@ def load_to_oracle(progress_callback=None, replace=False):
             db_config_write=ORACLE_CONFIG_WRITE,
             csv_dir=str(SERVER_NORMALIZED_DIR),
             replace=replace,
+            include_tentative=include_tentative,
         )
 
         loader.connect()
@@ -215,6 +222,28 @@ def load_to_oracle(progress_callback=None, replace=False):
     finally:
         if loader:
             loader.close()
+
+
+def display_review_tables(csv_dir):
+    """매칭 검토 대상(보류·제외)과 점검 리포트 문제 표 (정규화 결과 파일에서 읽음)"""
+    review_csv = Path(csv_dir) / REVIEW_FILE
+    if review_csv.exists():
+        review_df = pd.read_csv(review_csv, encoding='utf-8-sig', dtype=str).fillna('')
+        todo = review_df[review_df['LOAD'] != '적재']
+        st.subheader(f"🔎 매칭 검토 대상: {len(todo)}건 (보류 {todo['LOAD'].str.startswith('보류').sum()}건)")
+        if len(todo):
+            st.caption("맞는 짝이면 행의 앞 5개 컬럼을 plan_id_mapping.csv에 붙여넣거나 "
+                       "`python -m normalization.mapping confirm` 으로 대응표에 추가하세요.")
+            st.dataframe(todo, use_container_width=True)
+
+    issues_csv = Path(csv_dir) / ISSUES_FILE
+    if issues_csv.exists():
+        issues_df = pd.read_csv(issues_csv, encoding='utf-8-sig', dtype=str).fillna('')
+        st.subheader(f"🩺 점검 리포트: {len(issues_df)}건")
+        severities = st.multiselect("심각도", [SEV_ERROR, SEV_CHECK, SEV_INFO],
+                                    default=[SEV_ERROR, SEV_CHECK], key="issue_severity")
+        shown = issues_df[issues_df['SEVERITY'].isin(severities)]
+        st.dataframe(shown, use_container_width=True)
 
 
 def display_csv_data(csv_dir):
@@ -281,6 +310,13 @@ def main():
             value=False,
             disabled=not DB_AVAILABLE,
             help="체크하면 이미 적재된 사업(PLAN_ID)의 하위 데이터를 지우고 다시 적재합니다. 해제 시 건너뜀"
+        )
+
+        include_tentative = st.checkbox(
+            "⏸️ 추정 매칭도 적재",
+            value=False,
+            disabled=not DB_AVAILABLE,
+            help="한쪽 이름만 맞았거나 비슷한 정도로 매칭된 사업도 적재합니다. 해제 시 보류(matching_review.csv 확인)"
         )
 
         if not DB_MODULE_LOADED:
@@ -434,19 +470,25 @@ def main():
                         - 성과: {norm_stats['performances']}건
                         - 대표성과: {norm_stats['achievements']}건
                         """)
+                        mc, qc = norm_stats['match_counts'], norm_stats['quality_counts']
+                        st.info(f"🔎 매칭: 확정 {mc[STATUS_CONFIRMED]}건 / 추정 {mc[STATUS_TENTATIVE]}건 / "
+                                f"미매칭 {mc[STATUS_UNMATCHED]}건 · 🩺 점검 필요 {qc[SEV_ERROR] + qc[SEV_CHECK]}건 "
+                                f"→ '처리 결과' 탭에서 확인")
 
                     # 4단계: Oracle DB 적재
                     if enable_db_load and DB_AVAILABLE:
                         status_text.text("🗄️ Oracle DB 적재 중...")
                         try:
-                            db_stats = load_to_oracle(lambda msg: status_text.text(msg), replace=replace_existing)
+                            db_stats = load_to_oracle(lambda msg: status_text.text(msg), replace=replace_existing,
+                                                      include_tentative=include_tentative)
                             st.session_state.db_stats = db_stats
                             progress_bar.progress(1.0)
                             
                             if db_stats:
                                 st.success(
                                     f"✅ DB 적재 완료: {db_stats['total_records']}건 "
-                                    f"(건너뜀 {db_stats.get('skipped_unmatched', 0) + db_stats.get('skipped_existing', 0) + db_stats.get('skipped_invalid', 0)}건, "
+                                    f"(건너뜀 {db_stats.get('skipped_unmatched', 0) + db_stats.get('skipped_tentative', 0) + db_stats.get('skipped_existing', 0) + db_stats.get('skipped_invalid', 0)}건, "
+                                    f"그중 추정 매칭 보류 {db_stats.get('skipped_tentative', 0)}건, "
                                     f"실패 {db_stats.get('failed', 0)}건)"
                                 )
                                 if db_stats.get('failed', 0):
@@ -508,6 +550,8 @@ def main():
                     st.metric("성과", stats['performances'])
                 with cols[4]:
                     st.metric("대표성과", stats['achievements'])
+
+                display_review_tables(SERVER_NORMALIZED_DIR)
         else:
             st.info("ℹ️ 아직 처리된 결과가 없습니다.")
 
@@ -543,15 +587,21 @@ def main():
             with cols[3]:
                 st.metric("⚠️ 차이점", f"{stats.get('diff_found', 0)}건")
 
-            cols = st.columns(4)
+            cols = st.columns(5)
             with cols[0]:
                 st.metric("⏭️ 건너뜀(미매칭)", f"{stats.get('skipped_unmatched', 0):,}건")
             with cols[1]:
-                st.metric("⏭️ 건너뜀(이미 적재)", f"{stats.get('skipped_existing', 0):,}건")
+                st.metric("⏸️ 보류(추정 매칭)", f"{stats.get('skipped_tentative', 0):,}건")
             with cols[2]:
-                st.metric("⏭️ 건너뜀(연도 오류)", f"{stats.get('skipped_invalid', 0):,}건")
+                st.metric("⏭️ 건너뜀(이미 적재)", f"{stats.get('skipped_existing', 0):,}건")
             with cols[3]:
+                st.metric("⏭️ 건너뜀(연도 오류)", f"{stats.get('skipped_invalid', 0):,}건")
+            with cols[4]:
                 st.metric("❌ INSERT 실패", f"{stats.get('failed', 0):,}건")
+
+            if stats.get('skipped_tentative', 0) > 0:
+                st.info("ℹ️ 추정 매칭 사업은 적재를 보류했습니다. '처리 결과' 탭의 검토 대상을 확인해 대응표에 추가하거나, "
+                        "사이드바의 '추정 매칭도 적재'를 체크하세요.")
 
             if stats.get('skipped_existing', 0) > 0:
                 st.info("ℹ️ 이미 적재된 사업은 건너뛰었습니다. 다시 적재하려면 사이드바의 '이미 적재된 사업 데이터 교체'를 체크하세요.")
@@ -572,6 +622,7 @@ def main():
                     '테이블': k,
                     '적재': f"{v['loaded']:,}건",
                     '건너뜀(미매칭)': f"{v['skipped_unmatched']:,}건",
+                    '보류(추정 매칭)': f"{v.get('skipped_tentative', 0):,}건",
                     '건너뜀(이미 적재)': f"{v['skipped_existing']:,}건",
                     '삭제 후 교체': f"{v['deleted']:,}건",
                     '실패': f"{v['failed']:,}건",

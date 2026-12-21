@@ -51,9 +51,10 @@ def test_key_achievements_split_and_short_items_skipped():
     text = ("(2) 2023년도 추진실적\n① 대표성과\n"
             "○ 첫 번째 대표 성과 설명 문장입니다\n○ 짧음\n○ 세 번째 대표 성과 설명 문장입니다\n② 기타 내용")
     records = extract_key_achievements(text, 'P1', 2023)
-    # 10자 이하('짧음')는 빠지고, 순번은 원문 위치 기준(1, 3)
-    assert [r['ACHIEVEMENT_ORDER'] for r in records] == [1, 3]
-    assert records[0]['DESCRIPTION'].endswith('첫 번째 대표 성과 설명 문장입니다')
+    # 10자 이하('짧음')는 빠지고, 순번은 실제로 담긴 순서(1, 2) - 건너뛴 항목 때문에 비지 않음
+    assert [r['ACHIEVEMENT_ORDER'] for r in records] == [1, 2]
+    # 첫 항목에도 '○' 접두가 남지 않음
+    assert records[0]['DESCRIPTION'] == '첫 번째 대표 성과 설명 문장입니다'
     assert records[1]['DESCRIPTION'] == '세 번째 대표 성과 설명 문장입니다'
     assert all(r['PLAN_ID'] == 'P1' and r['ACHIEVEMENT_YEAR'] == 2023 for r in records)
     # ② 이후 내용은 포함되지 않음
@@ -74,3 +75,16 @@ def test_qualitative_bullet_lines_only():
 
 def test_qualitative_short_section_ignored():
     assert extract_qualitative_achievements('추진실적 짧음', 'P1', 2024) == []
+
+
+def test_key_achievements_strip_bullet_even_without_newline_split():
+    # 항목이 하나뿐이어도 '○' 접두 제거
+    records = extract_key_achievements("① 대표성과\n○ 단 하나뿐인 대표 성과 설명 문장", 'P1', 2023)
+    assert [(r['ACHIEVEMENT_ORDER'], r['DESCRIPTION']) for r in records] == [(1, '단 하나뿐인 대표 성과 설명 문장')]
+
+
+def test_qualitative_same_line_matched_by_both_patterns_kept_once():
+    # '○ 추진실적' 문단은 두 패턴에 모두 맞음 → 같은 줄이 2번 들어가면 안 됨 (처음 순서 유지)
+    text = "○ 추진실적\n• 신규과제 10건 선정 완료\n- 기술이전 3건 달성"
+    records = extract_qualitative_achievements(text, 'P1', 2024)
+    assert [r['ORIGINAL_TEXT'] for r in records] == ['• 신규과제 10건 선정 완료', '- 기술이전 3건 달성']
